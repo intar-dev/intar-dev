@@ -175,7 +175,10 @@ pub(super) fn interface() -> Option<String> {
         })
         .map(|entry| {
             let virtual_nic = !entry.path().join("device").exists();
-            (virtual_nic, entry.file_name().to_string_lossy().into_owned())
+            (
+                virtual_nic,
+                entry.file_name().to_string_lossy().into_owned(),
+            )
         })
         .filter(|(virtual_nic, name)| !virtual_nic || !name.starts_with("dummy"))
         .collect();
