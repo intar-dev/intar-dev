@@ -72,11 +72,27 @@ const QUIESCE_FUNCTION: &str = r#"quiesce() {
 }
 "#;
 
+/// k3s keeps the build VM's address (10.0.2.15) on its node, and a run has
+/// another one: its network policy controller then finds no interface with
+/// the node's address and stops k3s. Without the address annotations and
+/// with the uninitialized taint back, k3s's cloud controller waits for the
+/// agent to annotate the run's address at start and sets the node's
+/// addresses from it; the policy controller waits for that.
+const K3S_NODE_RESET: &str = r"if systemctl is-active -q k3s.service; then
+  for node in $(k3s kubectl get nodes -o name); do
+    k3s kubectl annotate ${node} k3s.io/internal-ip- k3s.io/external-ip- k3s.io/hostname- >/dev/null
+    k3s kubectl taint nodes ${node#node/} node.cloudprovider.kubernetes.io/uninitialized=true:NoSchedule --overwrite >/dev/null
+  done
+fi
+";
+
 /// Make the image a run image: `defer` units are stopped with all their
 /// processes and wait for `intar-lab.target`, and nothing of the build, no
 /// host key, no machine id and no cache stays.
 pub(crate) fn finalize_script(defer: &BTreeSet<String>) -> String {
     let mut script = String::from("set -eu\n");
+    // Before a deferred k3s stops: kubectl needs it.
+    script.push_str(K3S_NODE_RESET);
     if !defer.is_empty() {
         script.push_str(QUIESCE_FUNCTION);
     }
@@ -212,6 +228,8 @@ mod tests {
             );
         }
         assert!(script.find("quiesce() {") < stop("b.timer"));
+        // k3s forgets the build VM's address while it still runs.
+        assert!(script.find("uninitialized=true:NoSchedule") < stop("k3s.service"));
         assert!(script.find("systemctl disable 'k3s.service'") < script.find("\nsync\n"));
         // The leftovers of a `KillMode=process` unit go with its cgroup,
         // and the build fails when they do not.
