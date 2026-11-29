@@ -18,8 +18,8 @@ decides comes from the request, the signed token, and its own S3 bucket.
 | OCI Distribution API: pull, push, tags, deletes | Decides who may read or write which digests (D1 grants) |
 | Verifies the token's signature, lifetime and grants | Signs short-lived tokens that carry those grants |
 | Stores bytes in S3, checks every digest | Pipeline sessions, budgets, build results, catalog |
-| Enforces a session's byte budget named in the token | Picks which manifests are no longer rooted and deletes them |
-| Garbage-collects blobs no manifest or link needs | |
+| Enforces a session's byte budget named in the token | Computes the root set from D1 and writes it to Heliopolis |
+| Garbage-collects whatever no root needs | Pushes specs, which it writes itself today |
 
 Heliopolis stays a plain OCI registry without Intar's own rules. Intar-specific
 manifest checks (artifact types, guest contract) run in the Worker when it
@@ -47,27 +47,41 @@ without downtime.
 ```
 
 - `iss` and `aud` must equal the configured values. `exp` is required, and `nbf` is checked when present.
-- `access` follows the Docker token specification. The actions are `pull`, `push` and `delete`.
+- `access` follows the Docker token specification. The actions are `pull`, `push`, `delete` and `roots`, which writes the root set.
 - An entry with `digests` grants only those roots: a root manifest, everything that manifest references (one level deep, or through an index), or a root blob. Without `digests`, the entry grants the whole repository.
 - `push` grants upload, manifest put and a blob `HEAD` in that repository. A `HEAD` shows only whether a blob exists, as the Worker's `HEAD` does today.
-- `budget` is optional. When present, the new bytes a push stores count against `budget.id`, and the push stops at `budget.bytes`. A blob that is already stored counts nothing. Heliopolis keeps the count on its own disk.
+- A client asks the token endpoint for exactly what it is about to read: `scope=repository:machines:pull` with one `digest=sha256:…` per image. The Worker grants the digests it allows, so tokens stay small and are never stale for a new assignment.
+- `budget` is optional. When present, every byte a push sends counts against `budget.id` as it arrives, so spooled uploads count too. A blob that turns out to be stored already is refunded. Heliopolis keeps the count on its own disk. A token with a budget may hold at most 8 open uploads, and an upload idle for an hour is dropped.
 - Revocation takes up to a token's lifetime, where today every request re-checks D1. The Worker should mint tokens for 5 minutes or less.
 
-An unauthenticated or under-granted request gets `401` with
+A request without a valid token gets `401` with
 `WWW-Authenticate: Bearer realm="<token realm>",service="<aud>",scope="repository:<name>:<actions>"`.
-The realm is the Worker's token endpoint. A grant that is missing looks the same as an unknown object (`404`), as it does today.
+The realm is the Worker's token endpoint. A request whose token lacks the
+grant gets the same `401` with `error="insufficient_scope"`, whether or not the
+object exists, so a client asks once for a fresh token. That picks up an
+assignment made after the old token was minted. Only a granted request learns
+whether an object exists (`404`).
 
 ## Repositories
 
 There are three shared repositories, so a blob is stored and uploaded once
 across every image that holds it:
 
-- `machines`: machine images. A host's token names the image digests it is assigned.
-- `kino`: Kino artifacts. Every current agent host may read the whole repository. The tag `current` replaces the Worker's Kino pin.
-- `specs`: VM specs, stored as plain blobs. A token names the spec digests it may read.
+- `machines`: machine images. A token names the image digests it may read.
+- `kino`: Kino artifacts, pushed only by the publish token. Every current agent host may read the whole repository. The Kino pin stays in the Worker, and clients learn the pinned digest from it.
+- `specs`: VM specs, plain blobs that only the Worker pushes. A token names the spec digests it may read.
 
-Clients change their paths from `/v2/machines/<image>/…` to `/v2/machines/…`,
-and the tag `machine` goes away (they read by digest).
+A blob is *in* a repository once it was uploaded there with its body, or
+mounted from a repository the token may pull. A manifest `PUT` accepts only
+descriptors in its own repository. In the shared `machines` repository, that
+means a pusher who knows a digest can reference a layer another scope
+uploaded, as it can today (the Worker checks the bucket globally). Repositories
+per scope would close that, but every client would then need each image's
+scope, which the desired state does not carry. That is the upgrade path if
+the hole matters.
+
+Clients move from `/v2/machines/<image>/…` to `/v2/machines/…`. The tags
+`machine` and `current` go away, so clients read by digest.
 
 ## API
 
@@ -80,6 +94,10 @@ This is the OCI Distribution v1.1 subset that the conformance suite's pull, push
 - `GET`/`HEAD`/`PUT`/`DELETE /v2/<name>/manifests/<tag or digest>`
 - `GET /v2/<name>/tags/list`, with `n` and `last`
 - `DELETE /v2/<name>/blobs/<digest>`
+- `PUT`/`POST`/`GET /v2/<name>/roots` (not OCI): the repository's root set. The Worker writes it whole (`PUT`) or adds digests (`POST`), as `{"digests": [...]}`
+
+Every request is logged as one `registry.request` record: `sub`, repository,
+digest, status and bytes. That replaces the Worker's `registry.pull` audit.
 
 The referrers API is not implemented, and neither are blob mounts without
 `from`.
@@ -93,17 +111,21 @@ oci/sha256/<hex>                                  blob or manifest bytes (same k
 repositories/<name>/_layers/sha256/<hex>          the blob is in <name>; empty
 repositories/<name>/_manifests/sha256/<hex>       the manifest is in <name>; holds its media type
 repositories/<name>/_tags/<tag>                   holds the digest
+repositories/<name>/_roots                        the root set: JSON, written whole
 ```
 
 The blob keys are the R2 bucket's own, so moving the bytes is a single
 `rclone copy r2:…/oci s3:…/oci`. The links are rebuilt from D1's
-`registry_manifests`.
+`registry_manifests` and `registry_manifest_blobs`, and specs from the
+sweep's spec roots. A manifest that nothing records is not linked; the dry run
+lists those apart.
 
 An upload is spooled to the server's state directory. On the final `PUT`,
 Heliopolis hashes it, compares the digest, and only then writes
 `oci/sha256/<hex>` and the repository link. A blob that is already stored is
-not written again, but its body is still read and checked. That proves the
-pusher holds the content before the blob becomes readable in its repository.
+not written again, but its body is still read and checked. Every upload and
+every manifest `PUT` rewrites its link, including for content that is already
+stored, so the link's age is the time of the last push.
 
 A manifest `PUT` is refused unless every descriptor it references (its config
 and layers, or the manifests an index lists) is in the repository with the
@@ -111,25 +133,67 @@ stated size.
 
 ## Garbage collection
 
-Heliopolis deletes a manifest only when it is asked to (`DELETE`). The Worker
-decides which manifests D1 no longer roots, as the sweep does today. Blob
-collection is Heliopolis's own. Every `gc_interval` (6 h by default), it
-takes the write side of a lock that every upload holds for reading, then:
+The Worker keeps deciding what is needed: on every sweep pass it computes the
+root set from D1 (revisions, runs, desired states, preparations, Kino pins and
+specs) and writes it whole with `PUT /v2/<name>/roots`. Heliopolis never
+learns why a digest is a root.
 
-1. For each repository, it drops the `_layers` links that no manifest in that repository references and that are older than `gc_grace` (24 h by default).
-2. It deletes every `oci/sha256/` object that is not a manifest, is not referenced by a manifest, has no `_layers` link, and is older than `gc_grace`.
-3. It deletes spooled uploads older than `gc_grace`.
+Between root sets, the Worker adds a digest with `POST /v2/<name>/roots`
+*before* it hands out a reference to an image that the last root set might
+lack. That covers a pipeline result that answers with an image already
+standing, or a revision pinned to a build key's current image. It then checks
+the image is still there with a `HEAD`, and builds it again if it is not. The
+Worker's sweep lease already keeps the add apart from writing a whole set.
+
+Every `gc_interval` (6 h by default), Heliopolis computes what to delete
+without a lock. It then takes the write side of a lock and computes again,
+with the manifests from the first pass cached, so only what changed in
+between costs anything. It deletes what that second pass found. Pushes take
+the read side only for the short step that checks a blob and writes its link,
+and for a manifest `PUT`, so the write lock waits seconds, not for whole
+uploads. For each repository it keeps:
+
+- the roots and the tags, closed over what their manifests reference (config, layers, and the manifests of an index);
+- every link younger than `gc_grace` (24 h by default), so a push whose result is not yet recorded survives, and so does a root recorded after the last root set.
+
+It drops every other link, then deletes every `oci/sha256/` object that no
+repository keeps and that is older than `gc_grace`.
+
+It fails closed:
+
+- A repository without a root set is never collected.
+- A repository whose root set is older than `roots_max_age` (12 h) is skipped and logged, so a stalled Worker sweep deletes nothing.
+- An S3 error, or a root whose manifest is unreadable, stops the pass before its first delete.
+
+`gc_mode` is `report` by default: the pass only logs what it would delete. It
+becomes `delete` after a report has been compared with the Worker's sweep.
+
+A manifest pushed but never recorded is no root, so it goes away after
+`gc_grace`. So does whatever an abandoned pipeline left.
 
 ## Limits and choices
 
-- Heliopolis runs as one instance: uploads spool on local disk and the GC lock is in-process. Scaling out needs S3 multipart uploads and a lock shared through the bucket.
+- Heliopolis runs as one instance: uploads spool on local disk and the GC lock is in-process. Scaling out needs S3 multipart uploads and a lock shared through the bucket. A GC pass blocks pushes while it runs.
+- The spool is capped at `max_spool_bytes` in total, and an upload that would pass the cap is refused. Tokens with a budget may fill at most half of it, so pipelines cannot starve builders and the publish token.
 - A blob is at most `max_blob_bytes` (4 GiB by default, below S3's 5 GB single `PUT`). That is far above today's 95 MB Worker cap.
 - Pulls stream through Heliopolis rather than redirecting to presigned URLs. That keeps one endpoint and one firewall rule. A redirect to presigned URLs is the next step if bandwidth matters.
+
+## Testing
+
+`cargo test -p heliopolis` runs the integration tests against an in-process
+S3 (`s3s-fs`). With `HELIOPOLIS_TEST_S3=<endpoint>,<region>,<access key>,<secret key>`
+they run against a real S3 instead, each in a new bucket. Use that for the
+provider before cut-over. Against `rclone serve s3` (v1.69.2), start rclone
+with `TZ=UTC`: it labels local times as UTC, so every object looks young and GC
+keeps it.
+
+`examples/dev_token_server.rs` is a token realm for local runs that grants
+any scope it is asked for. Never deploy it.
 
 ## Roll-out slices
 
 1. **This crate**: the registry, tested locally against an in-process S3 (`s3s-fs`), plus a run of the OCI conformance suite against `rclone serve s3`.
-2. **Worker as token issuer**: `/v2/token` signs Heliopolis tokens with grants from today's grant SQL. Push credentials (builders, pipelines, the publish token) get push tokens with budgets. Build-result recording reads the manifest from Heliopolis and keeps the Intar checks.
+2. **Worker as token issuer**: `/v2/token` signs Heliopolis tokens with grants from today's grant SQL, for hosts and for the desktop app. Push credentials (builders, pipelines, the publish token) get push tokens with budgets. The Worker pushes specs itself. Build-result recording reads the manifest from Heliopolis and keeps the Intar checks. The sweep writes root sets instead of deleting objects.
 3. **Clients**: the agent, the desktop app and `intar-image-upload` use the new paths and request a scope for each repository.
-4. **Server and migration**: a release product and systemd unit; `rclone` copy of `oci/`, links rebuilt from D1, then a cut-over flag.
-5. **Retire R2's `oci/`**: the sweep deletes through Heliopolis, and the `oci/` prefix is removed from R2.
+4. **Server and migration**: a release product and systemd unit; an `rclone` copy of `oci/`, links rebuilt from D1, and a dry run that diffs Heliopolis's kept set (in `report` mode) against the sweep's mark set; then a cut-over flag.
+5. **Retire R2's `oci/`**: once every enrolled host reads from Heliopolis, the Worker's `/v2` and `/registry/v1` image routes go away and the `oci/` prefix is removed from R2. Until then the Worker's `/v2` keeps serving the agents that are already deployed, from R2.

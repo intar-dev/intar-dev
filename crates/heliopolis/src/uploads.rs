@@ -1,0 +1,173 @@
+//! Upload sessions spooled on local disk, and the byte budgets they charge.
+//!
+//! A budget's stored bytes are kept in `<state>/budgets/<sha256 of its id>`.
+//! Bytes still spooled are charged in memory only, because the spool is
+//! cleared on start.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+/// The most open uploads one budget may hold.
+pub const MAX_OPEN_PER_BUDGET: usize = 8;
+
+pub struct Session {
+    pub name: String,
+    pub sub: String,
+    pub budget: Option<(String, u64)>,
+    pub path: PathBuf,
+    pub len: u64,
+    touched: Instant,
+}
+
+#[derive(Default)]
+pub struct Uploads {
+    /// Sessions at rest; a session being written is taken out of the map.
+    sessions: HashMap<String, Session>,
+    /// Every session's spooled bytes, at rest or in use.
+    spooled: u64,
+    budgeted_spooled: u64,
+    open: HashMap<String, usize>,
+    inflight: HashMap<String, u64>,
+    stored: HashMap<String, u64>,
+}
+
+pub enum Refusal {
+    Budget,
+    TooManyOpen,
+    SpoolFull,
+    TooLarge,
+}
+
+impl Uploads {
+    pub fn open(&mut self, id: String, mut session: Session) -> Result<(), Refusal> {
+        if let Some((budget, _)) = &session.budget {
+            let open = self.open.entry(budget.clone()).or_default();
+            if *open >= MAX_OPEN_PER_BUDGET {
+                return Err(Refusal::TooManyOpen);
+            }
+            *open += 1;
+        }
+        session.touched = Instant::now();
+        self.sessions.insert(id, session);
+        Ok(())
+    }
+
+    /// Takes a session out for writing, if `sub` opened it for `name`.
+    pub fn take(&mut self, id: &str, name: &str, sub: &str) -> Option<Session> {
+        let session = self.sessions.get(id)?;
+        if session.name != name || session.sub != sub {
+            return None;
+        }
+        self.sessions.remove(id)
+    }
+
+    pub fn give_back(&mut self, id: String, mut session: Session) {
+        session.touched = Instant::now();
+        self.sessions.insert(id, session);
+    }
+
+    /// Charges `bytes` more for `session` before they are written.
+    pub fn reserve(
+        &mut self,
+        state: &Path,
+        session: &Session,
+        bytes: u64,
+        max_blob: u64,
+        max_spool: u64,
+    ) -> Result<(), Refusal> {
+        if session.len + bytes > max_blob {
+            return Err(Refusal::TooLarge);
+        }
+        if self.spooled + bytes > max_spool {
+            return Err(Refusal::SpoolFull);
+        }
+        if let Some((budget, limit)) = &session.budget {
+            // Pipelines may fill half of the spool, so builders always have room.
+            if self.budgeted_spooled + bytes > max_spool / 2 {
+                return Err(Refusal::SpoolFull);
+            }
+            let stored = self.stored(state, budget);
+            let inflight = self.inflight.get(budget).copied().unwrap_or(0);
+            if stored + inflight + bytes > *limit {
+                return Err(Refusal::Budget);
+            }
+            *self.inflight.entry(budget.clone()).or_default() += bytes;
+            self.budgeted_spooled += bytes;
+        }
+        self.spooled += bytes;
+        Ok(())
+    }
+
+    /// Ends a session: its spool file goes, and `stored` of its bytes now count as stored.
+    pub fn close(&mut self, state: &Path, session: &Session, stored: bool) -> Result<()> {
+        let _ = std::fs::remove_file(&session.path);
+        self.spooled = self.spooled.saturating_sub(session.len);
+        if let Some((budget, _)) = &session.budget {
+            self.budgeted_spooled = self.budgeted_spooled.saturating_sub(session.len);
+            if let Some(inflight) = self.inflight.get_mut(budget) {
+                *inflight = inflight.saturating_sub(session.len);
+            }
+            if let Some(open) = self.open.get_mut(budget) {
+                *open = open.saturating_sub(1);
+            }
+            if stored {
+                let total = self.stored(state, budget) + session.len;
+                self.stored.insert(budget.clone(), total);
+                write_atomic(&budget_path(state, budget), total.to_string().as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn expire(&mut self, idle: Duration) {
+        let stale: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.touched.elapsed() > idle)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            if let Some(session) = self.sessions.remove(&id) {
+                // Expiry never stores anything, so the state path is not read.
+                let _ = self.close(Path::new(""), &session, false);
+            }
+        }
+    }
+
+    fn stored(&mut self, state: &Path, budget: &str) -> u64 {
+        *self.stored.entry(budget.to_owned()).or_insert_with(|| {
+            std::fs::read_to_string(budget_path(state, budget))
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(0)
+        })
+    }
+}
+
+impl Session {
+    pub fn new(name: String, sub: String, budget: Option<(String, u64)>, path: PathBuf) -> Self {
+        Self {
+            name,
+            sub,
+            budget,
+            path,
+            len: 0,
+            touched: Instant::now(),
+        }
+    }
+}
+
+fn budget_path(state: &Path, budget: &str) -> PathBuf {
+    state
+        .join("budgets")
+        .join(crate::sha256_hex(budget.as_bytes()))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let partial = path.with_extension("partial");
+    std::fs::write(&partial, bytes).with_context(|| format!("writing {}", partial.display()))?;
+    std::fs::rename(&partial, path).with_context(|| format!("renaming to {}", path.display()))
+}
