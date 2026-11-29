@@ -162,20 +162,28 @@ async fn network(boot: &GuestBootV3) -> Result<(), String> {
     }
 }
 
-/// The NIC is the entry with a `device` link and ARP type 1; `sit0` and `lo`
-/// have neither. Sorted, so the choice does not depend on kernfs hash order.
+/// The NIC is the Ethernet-type (ARP type 1) entry with a `device` link;
+/// `sit0` and `lo` are not Ethernet. unkernel's NIC (kwnet) has no `device`
+/// link, so without one the first Ethernet entry that is not a dummy counts.
+/// Sorted, so the choice does not depend on kernfs hash order.
 pub(super) fn interface() -> Option<String> {
-    let mut nics: Vec<String> = std::fs::read_dir("/sys/class/net")
+    let mut nics: Vec<(bool, String)> = std::fs::read_dir("/sys/class/net")
         .ok()?
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().join("device").exists())
         .filter(|entry| {
             std::fs::read_to_string(entry.path().join("type")).is_ok_and(|kind| kind.trim() == "1")
         })
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .map(|entry| {
+            let virtual_nic = !entry.path().join("device").exists();
+            (
+                virtual_nic,
+                entry.file_name().to_string_lossy().into_owned(),
+            )
+        })
+        .filter(|(virtual_nic, name)| !virtual_nic || !name.starts_with("dummy"))
         .collect();
     nics.sort();
-    nics.into_iter().next()
+    nics.into_iter().next().map(|(_, name)| name)
 }
 
 async fn prepare_ssh(boot: &GuestBootV3) -> Result<(), String> {

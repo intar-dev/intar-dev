@@ -72,11 +72,34 @@ const QUIESCE_FUNCTION: &str = r#"quiesce() {
 }
 "#;
 
+/// k3s keeps the build VM's address (10.0.2.15) on its node, and a run has
+/// another one: its network policy controller then finds no interface with
+/// the node's address and stops k3s. Without the address annotations and
+/// with the uninitialized taint back, k3s's cloud controller waits for the
+/// agent to annotate the run's address at start and sets the node's
+/// addresses from it; the policy controller waits for that. A k3s that has
+/// just started may not answer yet; one that lists no node fails the build.
+const K3S_NODE_RESET: &str = r#"if systemctl is-active -q k3s.service; then
+  i=0
+  until nodes="$(k3s kubectl get nodes -o name)" && [ -n "$nodes" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || { echo 'k3s runs but lists no node: its address cannot be reset' >&2; exit 1; }
+    sleep 1
+  done
+  for node in $nodes; do
+    k3s kubectl annotate "$node" k3s.io/internal-ip- k3s.io/external-ip- k3s.io/hostname- >/dev/null
+    k3s kubectl taint nodes "${node#node/}" node.cloudprovider.kubernetes.io/uninitialized=true:NoSchedule --overwrite >/dev/null
+  done
+fi
+"#;
+
 /// Make the image a run image: `defer` units are stopped with all their
 /// processes and wait for `intar-lab.target`, and nothing of the build, no
 /// host key, no machine id and no cache stays.
 pub(crate) fn finalize_script(defer: &BTreeSet<String>) -> String {
     let mut script = String::from("set -eu\n");
+    // Before a deferred k3s stops: kubectl needs it.
+    script.push_str(K3S_NODE_RESET);
     if !defer.is_empty() {
         script.push_str(QUIESCE_FUNCTION);
     }
@@ -212,6 +235,8 @@ mod tests {
             );
         }
         assert!(script.find("quiesce() {") < stop("b.timer"));
+        // k3s forgets the build VM's address while it still runs.
+        assert!(script.find("uninitialized=true:NoSchedule") < stop("k3s.service"));
         assert!(script.find("systemctl disable 'k3s.service'") < script.find("\nsync\n"));
         // The leftovers of a `KillMode=process` unit go with its cgroup,
         // and the build fails when they do not.
@@ -292,6 +317,43 @@ mod tests {
             String::from_utf8_lossy(&stays.stderr)
                 .contains("could not kill the processes in /system.slice/k3s.service")
         );
+    }
+
+    /// The reset against stubs: an API that answers late still resets
+    /// every node, one that never lists a node fails the build, and an
+    /// inactive k3s is left alone.
+    #[test]
+    fn the_k3s_node_reset_waits_for_the_api_and_fails_without_it() {
+        let run = |active: bool, failures: u32| {
+            let script = format!(
+                // The node list runs in a subshell: the count of failures left lives in a file.
+                "set -eu\nexec 3>&1\nleft=\"$(mktemp)\"\necho {failures} > \"$left\"\ntrap 'rm -f \"$left\"' EXIT\nsystemctl() {{ {}; }}\nsleep() {{ :; }}\nk3s() {{ case \"$2\" in get) n=\"$(cat \"$left\")\"; if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > \"$left\"; return 1; fi; printf 'node/a\\nnode/b\\n' ;; *) echo \"$*\" >&3 ;; esac; }}\n{K3S_NODE_RESET}echo done\n",
+                if active { "return 0" } else { "return 3" }
+            );
+            let output = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .expect("bash");
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let (ok, calls, _) = run(true, 3);
+        assert!(ok);
+        assert_eq!(
+            calls,
+            "kubectl annotate node/a k3s.io/internal-ip- k3s.io/external-ip- k3s.io/hostname-\n\
+             kubectl taint nodes a node.cloudprovider.kubernetes.io/uninitialized=true:NoSchedule --overwrite\n\
+             kubectl annotate node/b k3s.io/internal-ip- k3s.io/external-ip- k3s.io/hostname-\n\
+             kubectl taint nodes b node.cloudprovider.kubernetes.io/uninitialized=true:NoSchedule --overwrite\n\
+             done\n"
+        );
+        let (ok, calls, errors) = run(true, 1000);
+        assert!(!ok && calls.is_empty(), "{calls}");
+        assert!(errors.contains("lists no node"), "{errors}");
+        assert_eq!(run(false, 1000), (true, "done\n".to_owned(), String::new()));
     }
 
     #[test]
