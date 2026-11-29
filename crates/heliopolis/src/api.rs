@@ -602,11 +602,13 @@ async fn finish(
     // A new blob is written outside the lock: it is young, so GC keeps it.
     if app.store.head(&key).await?.is_none() {
         put_file(app, &key, session).await?;
+        session.written = true;
         wrote = true;
     }
     let _gc = app.gc_lock.read().await;
     if !wrote && app.store.head(&key).await?.is_none() {
         put_file(app, &key, session).await?;
+        session.written = true;
         wrote = true;
     }
     app.store

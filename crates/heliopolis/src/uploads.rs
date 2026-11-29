@@ -19,6 +19,8 @@ pub struct Session {
     pub budget: Option<(String, u64)>,
     pub path: PathBuf,
     pub len: u64,
+    /// Set once the bytes reached S3, so even a dropped request pays for them.
+    pub written: bool,
     touched: Instant,
 }
 
@@ -124,6 +126,7 @@ impl Uploads {
 
     /// Ends a session: its spool file goes, and `stored` of its bytes now count as stored.
     pub fn close(&mut self, state: &Path, session: &Session, stored: bool) -> Result<()> {
+        let stored = stored || session.written;
         let _ = std::fs::remove_file(&session.path);
         self.spooled = self.spooled.saturating_sub(session.len);
         if let Some((budget, _)) = &session.budget {
@@ -176,6 +179,7 @@ impl Session {
             budget,
             path,
             len: 0,
+            written: false,
             touched: Instant::now(),
         }
     }
