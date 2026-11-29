@@ -83,6 +83,58 @@ struct Request {
     claims: Claims,
 }
 
+/// A session taken out of the map. Whatever way the request ends, even a
+/// client that hangs up, the session goes back or is closed.
+struct Taken<'a> {
+    app: &'a App,
+    id: String,
+    session: Option<Session>,
+}
+
+impl<'a> Taken<'a> {
+    fn new(app: &'a App, id: &str, session: Session) -> Self {
+        Self {
+            app,
+            id: id.to_owned(),
+            session: Some(session),
+        }
+    }
+
+    fn session(&mut self) -> &mut Session {
+        self.session
+            .as_mut()
+            .expect("a taken session is held until it is settled")
+    }
+
+    fn give_back(mut self) {
+        if let Some(session) = self.session.take() {
+            self.app.uploads().give_back(self.id.clone(), session);
+        }
+    }
+
+    fn close(mut self, stored: bool) -> Result<()> {
+        match self.session.take() {
+            Some(session) => {
+                self.app
+                    .uploads()
+                    .close(&self.app.settings.state_dir, &session, stored)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = self
+                .app
+                .uploads()
+                .close(&self.app.settings.state_dir, &session, false);
+        }
+    }
+}
+
 async fn serve(
     State(app): State<Arc<App>>,
     method: Method,
@@ -321,6 +373,14 @@ async fn upload_start(app: &App, name: &str, request: Request, body: Body) -> Re
             return Ok(blob_created(name, &digest));
         }
     }
+    // The subject is what ties an upload to its pusher.
+    if request.claims.sub.is_empty() {
+        return Ok(oci_error(
+            StatusCode::FORBIDDEN,
+            "DENIED",
+            "a push token needs a subject",
+        ));
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let path = app.settings.state_dir.join("uploads").join(&id);
     tokio::fs::write(&path, b"")
@@ -331,20 +391,26 @@ async fn upload_start(app: &App, name: &str, request: Request, body: Body) -> Re
         .budget
         .as_ref()
         .map(|budget| (budget.id.clone(), budget.bytes));
-    let session = Session::new(name.to_owned(), request.claims.sub.clone(), budget, path);
+    let session = Session::new(
+        name.to_owned(),
+        request.claims.sub.clone(),
+        budget,
+        path.clone(),
+    );
     let sub = request.claims.sub.clone();
-    let mut uploads = app.uploads.lock().await;
-    if let Err(refusal) = uploads.open(id.clone(), session) {
+    let opened = app.uploads().open(id.clone(), session);
+    if let Err(refusal) = opened {
+        let _ = tokio::fs::remove_file(&path).await;
         return Ok(refused(refusal));
     }
     let Some(digest) = query(&request.uri, "digest") else {
         return Ok(upload_accepted(name, &id, 0));
     };
-    let Some(session) = uploads.take(&id, name, &sub) else {
+    let taken = app.uploads().take(&id, name, &sub);
+    let Some(session) = taken else {
         return Ok(upload_unknown());
     };
-    drop(uploads);
-    upload_finish(app, name, &digest, session, body).await
+    upload_finish(app, name, &digest, Taken::new(app, &id, session), body).await
 }
 
 async fn upload_patch(
@@ -354,9 +420,13 @@ async fn upload_patch(
     request: Request,
     body: Body,
 ) -> Result<Response> {
-    let Some(mut session) = app.uploads.lock().await.take(id, name, &request.claims.sub) else {
+    if !app.allows(&request.claims, name, "push", None).await? {
+        return Ok(denied());
+    }
+    let Some(session) = app.uploads().take(id, name, &request.claims.sub) else {
         return Ok(upload_unknown());
     };
+    let mut taken = Taken::new(app, id, session);
     if let Some(range) = request
         .headers
         .get(header::CONTENT_RANGE)
@@ -367,23 +437,20 @@ async fn upload_patch(
             .split('-')
             .next()
             .and_then(|start| start.parse::<u64>().ok());
-        if start != Some(session.len) {
-            let response = upload_range_invalid(name, id, session.len);
-            app.uploads.lock().await.give_back(id.to_owned(), session);
+        if start != Some(taken.session().len) {
+            let response = upload_range_invalid(name, id, taken.session().len);
+            taken.give_back();
             return Ok(response);
         }
     }
-    match append(app, &mut session, body).await {
+    match append(app, taken.session(), body).await {
         Ok(()) => {
-            let response = upload_accepted(name, id, session.len);
-            app.uploads.lock().await.give_back(id.to_owned(), session);
+            let response = upload_accepted(name, id, taken.session().len);
+            taken.give_back();
             Ok(response)
         }
         Err(response) => {
-            app.uploads
-                .lock()
-                .await
-                .close(&app.settings.state_dir, &session, false)?;
+            taken.close(false)?;
             Ok(*response)
         }
     }
@@ -403,14 +470,20 @@ async fn upload_put(
             "the digest is missing",
         ));
     };
-    let Some(session) = app.uploads.lock().await.take(id, name, &request.claims.sub) else {
+    if !app.allows(&request.claims, name, "push", None).await? {
+        return Ok(denied());
+    }
+    let Some(session) = app.uploads().take(id, name, &request.claims.sub) else {
         return Ok(upload_unknown());
     };
-    upload_finish(app, name, &digest, session, body).await
+    upload_finish(app, name, &digest, Taken::new(app, id, session), body).await
 }
 
 async fn upload_status(app: &App, name: &str, id: &str, request: &Request) -> Result<Response> {
-    let mut uploads = app.uploads.lock().await;
+    if !app.allows(&request.claims, name, "push", None).await? {
+        return Ok(denied());
+    }
+    let mut uploads = app.uploads();
     let Some(session) = uploads.take(id, name, &request.claims.sub) else {
         return Ok(upload_unknown());
     };
@@ -422,7 +495,10 @@ async fn upload_status(app: &App, name: &str, id: &str, request: &Request) -> Re
 }
 
 async fn upload_cancel(app: &App, name: &str, id: &str, request: &Request) -> Result<Response> {
-    let mut uploads = app.uploads.lock().await;
+    if !app.allows(&request.claims, name, "push", None).await? {
+        return Ok(denied());
+    }
+    let mut uploads = app.uploads();
     let Some(session) = uploads.take(id, name, &request.claims.sub) else {
         return Ok(upload_unknown());
     };
@@ -455,9 +531,7 @@ async fn append(app: &App, session: &mut Session, body: Body) -> Result<(), Box<
             ))
         })?;
         let bytes = chunk.len() as u64;
-        app.uploads
-            .lock()
-            .await
+        app.uploads()
             .reserve(
                 &app.settings.state_dir,
                 session,
@@ -481,15 +555,12 @@ async fn upload_finish(
     app: &App,
     name: &str,
     digest: &str,
-    mut session: Session,
+    mut taken: Taken<'_>,
     body: Body,
 ) -> Result<Response> {
-    let result = finish(app, name, digest, &mut session, body).await;
+    let result = finish(app, name, digest, taken.session(), body).await;
     let stored = matches!(result, Ok(Finished::Stored(true)));
-    app.uploads
-        .lock()
-        .await
-        .close(&app.settings.state_dir, &session, stored)?;
+    taken.close(stored)?;
     match result? {
         Finished::Refused(response) => Ok(response),
         Finished::Stored(_) => Ok(blob_created(name, digest)),
@@ -703,6 +774,17 @@ async fn manifest_put(
         ));
     }
     if app.store.head(&blob_key(&hex)).await?.is_none() {
+        // A manifest's bytes are a push like any other.
+        if let Some(budget) = &request.claims.budget
+            && let Err(refusal) = app.uploads().charge(
+                &app.settings.state_dir,
+                &budget.id,
+                budget.bytes,
+                bytes.len() as u64,
+            )?
+        {
+            return Ok(refused(refusal));
+        }
         app.store.put_bytes(&blob_key(&hex), bytes.to_vec()).await?;
     }
     // Rewritten on every push: its age is the time of the last push.
@@ -799,6 +881,9 @@ async fn roots(app: &App, name: &str, request: Request, body: Body) -> Result<Re
         return Ok(denied());
     }
     let _roots = app.roots_lock.lock().await;
+    // A root written while a GC pass deletes would not protect it: wait for
+    // the pass, so the Worker's HEAD after an addition sees what is left.
+    let _gc = app.gc_lock.read().await;
     let current: Option<Roots> = match app.store.get_bytes(&roots_key(name)).await? {
         Some(bytes) => Some(serde_json::from_slice(&bytes).context("a stored root set")?),
         None => None,

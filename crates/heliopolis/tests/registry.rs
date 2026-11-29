@@ -971,3 +971,118 @@ async fn a_push_makes_an_old_blob_young_again() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn uploads_keep_checking_the_grant_and_the_budget() {
+    let registry = start(DAY, DAY, false).await;
+    let push = pusher("machines");
+    let open = registry
+        .client
+        .post(format!("{}/v2/machines/blobs/uploads/", registry.url))
+        .bearer_auth(&push)
+        .send()
+        .await
+        .expect("open");
+    let location = open.headers()[header::LOCATION]
+        .to_str()
+        .expect("location")
+        .to_owned();
+
+    // The same subject, no longer granted push: the upload cannot go on.
+    let pull_only =
+        token(json!([{ "type": "repository", "name": "machines", "actions": ["pull"] }]));
+    for request in [
+        registry
+            .client
+            .patch(format!("{}{location}", registry.url))
+            .body("more"),
+        registry.client.put(format!(
+            "{}{location}?digest={}",
+            registry.url,
+            digest(b"more")
+        )),
+        registry.client.get(format!("{}{location}", registry.url)),
+        registry
+            .client
+            .delete(format!("{}{location}", registry.url)),
+    ] {
+        let refused = request
+            .bearer_auth(&pull_only)
+            .send()
+            .await
+            .expect("upload request");
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // A push token without a subject could drive anyone's uploads.
+    let exp = time::OffsetDateTime::now_utc().unix_timestamp() + 300;
+    let nameless = sign(
+        KEY,
+        json!({
+            "iss": "https://intar.dev", "aud": "heliopolis", "exp": exp,
+            "access": [{ "type": "repository", "name": "machines", "actions": ["push"] }],
+        }),
+    );
+    assert_eq!(
+        registry
+            .push_blob(&nameless, "machines", b"x")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // A manifest's bytes count against the budget like a blob's.
+    let budget = json!({ "id": "pipeline-2", "bytes": 10 });
+    let pipeline = token_with(
+        json!([{ "type": "repository", "name": "machines", "actions": ["push"] }]),
+        budget,
+    );
+    let manifest = serde_json::to_vec(
+        &json!({ "schemaVersion": 2, "mediaType": MANIFEST, "padding": "x".repeat(64) }),
+    )
+    .expect("manifest");
+    let refused = registry
+        .client
+        .put(format!(
+            "{}/v2/machines/manifests/{}",
+            registry.url,
+            digest(&manifest)
+        ))
+        .bearer_auth(&pipeline)
+        .header(header::CONTENT_TYPE, MANIFEST)
+        .body(manifest)
+        .send()
+        .await
+        .expect("PUT");
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    // A budget holds at most 8 open uploads; a refused open leaves no file.
+    let budget = json!({ "id": "pipeline-3", "bytes": 1000 });
+    let pipeline = token_with(
+        json!([{ "type": "repository", "name": "machines", "actions": ["push"] }]),
+        budget,
+    );
+    let mut statuses = Vec::new();
+    for _ in 0..9 {
+        let response = registry
+            .client
+            .post(format!("{}/v2/machines/blobs/uploads/", registry.url))
+            .bearer_auth(&pipeline)
+            .send()
+            .await
+            .expect("open");
+        statuses.push(response.status());
+    }
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::ACCEPTED)
+            .count(),
+        8
+    );
+    assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+    let spooled = std::fs::read_dir(registry._dirs.1.path().join("uploads"))
+        .expect("spool")
+        .count();
+    assert_eq!(spooled, 9, "the first upload and the budget's eight");
+}

@@ -43,7 +43,8 @@ pub struct App {
     gc_lock: RwLock<()>,
     /// Serializes root set writes.
     roots_lock: Mutex<()>,
-    uploads: Mutex<uploads::Uploads>,
+    /// A plain mutex, so a dropped request can release its upload synchronously.
+    uploads: std::sync::Mutex<uploads::Uploads>,
     /// What a manifest references; manifests never change, so neither does this.
     references: Mutex<HashMap<String, Arc<Vec<String>>>>,
 }
@@ -68,14 +69,20 @@ impl App {
             settings,
             gc_lock: RwLock::new(()),
             roots_lock: Mutex::new(()),
-            uploads: Mutex::new(uploads::Uploads::default()),
+            uploads: std::sync::Mutex::new(uploads::Uploads::default()),
             references: Mutex::new(HashMap::new()),
         }))
     }
 
     /// Drops uploads idle for longer than `idle`; the server calls it every minute.
     pub async fn expire_uploads(&self, idle: Duration) {
-        self.uploads.lock().await.expire(idle);
+        self.uploads().expire(idle);
+    }
+
+    fn uploads(&self) -> std::sync::MutexGuard<'_, uploads::Uploads> {
+        self.uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The digests manifest `digest` references: its config and layers, and

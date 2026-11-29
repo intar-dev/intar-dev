@@ -101,6 +101,27 @@ impl Uploads {
         Ok(())
     }
 
+    /// Charges bytes stored outside an upload (a manifest) against `budget`.
+    pub fn charge(
+        &mut self,
+        state: &Path,
+        budget: &str,
+        limit: u64,
+        bytes: u64,
+    ) -> Result<Result<(), Refusal>> {
+        let stored = self.stored(state, budget);
+        let inflight = self.inflight.get(budget).copied().unwrap_or(0);
+        if stored + inflight + bytes > limit {
+            return Ok(Err(Refusal::Budget));
+        }
+        self.stored.insert(budget.to_owned(), stored + bytes);
+        write_atomic(
+            &budget_path(state, budget),
+            (stored + bytes).to_string().as_bytes(),
+        )?;
+        Ok(Ok(()))
+    }
+
     /// Ends a session: its spool file goes, and `stored` of its bytes now count as stored.
     pub fn close(&mut self, state: &Path, session: &Session, stored: bool) -> Result<()> {
         let _ = std::fs::remove_file(&session.path);
