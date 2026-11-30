@@ -5,7 +5,7 @@ workflows behind it are described in [`ci/README.md`](ci/README.md).
 
 ## Releasing
 
-The agent, builder, image CLI, kino, Stargate, and the desktop app
+The agent, builder, image CLI, kino, Stargate, Heliopolis, and the desktop app
 (`intar-desktop`, tagged `desktop/vX.Y.Z`; its crate and program are `jumper`)
 are released as GitHub releases tagged `<prefix>/vX.Y.Z`. Nothing is
 published to crates.io or any other registry. The desktop app's release is a
@@ -158,6 +158,7 @@ before the workflow attested them have no attestation. Then:
   a rollback; after each `swamp workflow approve builder-rollout <step>`,
   `swamp workflow resume builder-rollout` continues the run.
 - **Stargate:** see "Rolling out" in `deploy/stargate/README.md`.
+- **Heliopolis:** see "Rolling out" in `deploy/heliopolis/README.md`.
 - **Kino:** hosts put the pinned Kino on each new VM's run disk, so a Kino
   release that keeps the guest contract needs no drain: running VMs keep
   theirs. The release workflow stores the release's Kino artifact in the

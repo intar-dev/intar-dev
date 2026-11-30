@@ -65,7 +65,8 @@ is the Rust gate, and `cuenv task lanes.<name>` runs the steps of one CI lane.
   [`RELEASING.md`](RELEASING.md).
 - Running a host: [`deploy/personal-metal`](deploy/personal-metal/README.md)
   for your own server, [`deploy/stargate`](deploy/stargate/README.md) for the
-  gateway, [`deploy/observability`](deploy/observability/README.md) for
+  gateway, [`deploy/heliopolis`](deploy/heliopolis/README.md) for the
+  machine image registry, [`deploy/observability`](deploy/observability/README.md) for
   dashboards and alerts.
 
 The host programs each have a README beside their code under `crates/`.

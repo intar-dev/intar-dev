@@ -3,7 +3,8 @@
 # What this main commit releases, at most one entry per product:
 #   - resume: the product's latest tag has no published release, because a
 #     publish failed after tagging. It is rebuilt from that tag.
-#   - new: git-cliff finds releasable commits since the latest tag, together
+#   - new: git-cliff finds releasable commits since the latest tag (or, for a
+#     product's first release, in its whole history), together
 #     with the dependency fixes deps-commits.py maps to the product. The next
 #     version is built from this commit, and publish tags it only once the
 #     build passed, so a failed build burns no version.
@@ -35,10 +36,9 @@ for product in "${product_list[@]}"; do
   project="$(jq -r .project <<<"${product}")"
   prefix="$(jq -r .prefix <<<"${product}")"
   latest="$(latest_tag "${prefix}")"
-  [ -n "${latest}" ] || { echo "${prefix} has no release tag to version from." >&2; exit 1; }
   mapfile -t cliff < <(jq -r "${cliff_args}" <<<"${product}")
 
-  if [ "$(release_state "${latest}")" != published ]; then
+  if [ -n "${latest}" ] && [ "$(release_state "${latest}")" != published ]; then
     test "$(git cat-file -t "refs/tags/${latest}")" = tag
     git merge-base --is-ancestor "${latest}^{commit}" "${GITHUB_SHA}"
     version="${latest#"${prefix}/v"}"
@@ -51,14 +51,27 @@ for product in "${product_list[@]}"; do
     entry="$(jq -c --arg tag "${latest}" --arg version "${version}" --arg ref "$(git rev-parse "${latest}^{commit}")" \
       '{tag: $tag, version: $version, ref: $ref, create_tag: false}' <<<'{}')"
   else
-    deps="$(python3 tools/workflows/release/deps-commits.py "${latest}" "${product}")"
+    # A first release has no tag to map dependency fixes from: all of its
+    # history is in it already.
+    deps=""
+    if [ -n "${latest}" ]; then
+      deps="$(python3 tools/workflows/release/deps-commits.py "${latest}" "${product}")"
+    fi
     if [ -n "${deps}" ]; then
       while IFS= read -r commit; do
         cliff+=(--with-commit "${commit}")
       done <<<"${deps}"
     fi
     # With nothing to release, git-cliff prints the latest tag.
-    next="$(git-cliff --config "${config}" "${cliff[@]}" --unreleased --bumped-version)"
+    if [ -n "${latest}" ]; then
+      next="$(git-cliff --config "${config}" "${cliff[@]}" --unreleased --bumped-version)"
+    else
+      # A first release is 0.1.0, once a commit is releasable: git-cliff's own
+      # first version is bare and fails the product's tag pattern.
+      releasable="$(git-cliff --config "${config}" "${cliff[@]}" --unreleased --context | jq '[.[].commits[]] | length')"
+      [ "${releasable}" -gt 0 ] || continue
+      next="${prefix}/v0.1.0"
+    fi
     # A draft whose build failed before a newer version was planned is stale.
     gh release list --limit 1000 --json tagName,isDraft \
       --jq ".[] | select(.isDraft and (.tagName | startswith(\"${prefix}/v\")) and .tagName != \"${next}\") | .tagName" |
@@ -75,7 +88,11 @@ for product in "${product_list[@]}"; do
     fi
     # --bump names the section ${next}, computed from the same commits. --tag
     # would put the --with-commit commits in a section of their own.
-    notes="$(git-cliff --config "${config}" "${cliff[@]}" --unreleased --bump --strip all)"
+    if [ -n "${latest}" ]; then
+      notes="$(git-cliff --config "${config}" "${cliff[@]}" --unreleased --bump --strip all)"
+    else
+      notes="$(git-cliff --config "${config}" "${cliff[@]}" --unreleased --tag "${next}" --strip all)"
+    fi
     if [ "$(release_state "${next}")" = missing ]; then
       gh release create "${next}" --draft --target "${GITHUB_SHA}" --title "${project} v${version}" --notes "${notes}"
     else
