@@ -75,6 +75,8 @@ const BUSY_BACKOFFS: u32 = 30;
 const BUSY_WAIT_CAP: Duration = Duration::from_secs(15);
 const REGISTRY_PAUSED_CODE: &str = "registry_paused";
 const REGISTRY_SWEEP_CODE: &str = "registry_sweep_in_progress";
+/// intar could not reach Heliopolis before it wrote anything.
+const HELIOPOLIS_UNAVAILABLE_CODE: &str = "heliopolis_unavailable";
 const RESULT_RECORDED_CODE: &str = "build_result_recorded";
 /// A pipeline's write found its writer's lease run out: nothing was written,
 /// and the same call passes again.
@@ -829,7 +831,7 @@ fn settle<T>(
 
 /// A body with a session code: the session no longer protected the call.
 /// The registry refuses writers for now: it is paused (a website deploy holds
-/// it) or a clean-up sweep runs. Its answer is a 409 naming one of the two,
+/// it), a clean-up sweep runs, or Heliopolis did not answer it. Its answer is a 409 naming one of the two,
 /// or a 409 without a body: the blob check is a HEAD, which carries none, and
 /// that route's own answers are only 200 and 404.
 fn registry_busy(error: &Error) -> bool {
@@ -845,7 +847,7 @@ fn registry_busy(error: &Error) -> bool {
     serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
         matches!(
             value.get("code").and_then(serde_json::Value::as_str),
-            Some(REGISTRY_PAUSED_CODE | REGISTRY_SWEEP_CODE)
+            Some(REGISTRY_PAUSED_CODE | REGISTRY_SWEEP_CODE | HELIOPOLIS_UNAVAILABLE_CODE)
         )
     })
 }
