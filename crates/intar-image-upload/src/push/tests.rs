@@ -385,6 +385,32 @@ fn a_paused_registry_is_waited_out_with_a_fresh_session() {
 }
 
 #[test]
+fn an_unavailable_heliopolis_is_waited_out_with_a_fresh_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, _) = image(dir.path());
+    let registry = FakeRegistry::start(move |request, seen| match request.method.as_str() {
+        "PUT" if request.path.contains("/manifests/") && seen == 0 => (
+            409,
+            r#"{"error":"Heliopolis is unavailable; try again","code":"heliopolis_unavailable"}"#
+                .to_owned(),
+        ),
+        "HEAD" => (404, String::new()),
+        _ => (201, "{}".to_owned()),
+    });
+    registry
+        .pusher()
+        .push_build(dir.path(), &manifest, "build-1", 1, Architecture::Amd64)
+        .unwrap();
+
+    let manifests = registry
+        .calls()
+        .iter()
+        .filter(|call| call.method == "PUT" && call.path.contains("/manifests/"))
+        .count();
+    assert_eq!(manifests, 2);
+}
+
+#[test]
 fn a_registry_that_stays_paused_fails_the_push_in_the_end() {
     let registry = FakeRegistry::start(|request, _| match request.method.as_str() {
         "HEAD" => (409, String::new()),
