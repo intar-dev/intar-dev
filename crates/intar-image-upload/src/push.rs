@@ -132,10 +132,11 @@ impl RegistryPusher {
             .heliopolis
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An off answer ends at once: each push of blobs asks again, so a
+        // push that waits out a busy registry follows Heliopolis switching on.
         if let Some(heliopolis) = kept.as_ref()
-            && (heliopolis.registry.is_none()
-                || (std::time::Instant::now() < heliopolis.until
-                    && failed.is_none_or(|failed| failed != heliopolis.token)))
+            && std::time::Instant::now() < heliopolis.until
+            && failed.is_none_or(|failed| failed != heliopolis.token)
         {
             return Ok(heliopolis.granted());
         }
@@ -173,9 +174,7 @@ impl RegistryPusher {
                     return Ok(Heliopolis {
                         registry: Some(heliopolis_registry(&granted.registry)?),
                         token: granted.token,
-                        until: std::time::Instant::now()
-                            + Duration::from_secs(granted.expires_in)
-                                .saturating_sub(HELIOPOLIS_TOKEN_MARGIN),
+                        until: std::time::Instant::now() + kept_for(granted.expires_in),
                     });
                 }
                 Ok(response) => {
@@ -909,6 +908,16 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests;
+
+/// How long a token of `expires_in` seconds is used: until shortly before
+/// it ends, and half its life when it is that short (it ends with the
+/// credential it was minted from), never not at all.
+fn kept_for(expires_in: u64) -> Duration {
+    let lifetime = Duration::from_secs(expires_in);
+    lifetime
+        .saturating_sub(HELIOPOLIS_TOKEN_MARGIN)
+        .max(lifetime / 2)
+}
 
 /// What `/heliopolis/token` answered.
 struct Heliopolis {

@@ -39,10 +39,23 @@ impl FakeRegistry {
         Self::start_naming(None, answer)
     }
 
+    /// Names `heliopolis` after answering `/heliopolis/token` with 404 `off` times.
+    fn start_switching(heliopolis: String, off: usize) -> Self {
+        Self::start_naming_after(Some(heliopolis), off, missing)
+    }
+
     /// With `heliopolis`, `/heliopolis/token` names it and issues
     /// `heliopolis-<n>`, n counting from 1.
     fn start_naming(
         heliopolis: Option<String>,
+        answer: impl Fn(&Request, usize) -> (u16, String) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_naming_after(heliopolis, 0, answer)
+    }
+
+    fn start_naming_after(
+        heliopolis: Option<String>,
+        off: usize,
         answer: impl Fn(&Request, usize) -> (u16, String) + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -71,6 +84,7 @@ impl FakeRegistry {
                     };
                     let (status, body) = if request.path.starts_with("/heliopolis/token") {
                         match &heliopolis {
+                            Some(_) if seen < off => (404, "{}".to_owned()),
                             None => (404, "{}".to_owned()),
                             Some(registry) => (
                                 200,
@@ -973,4 +987,22 @@ fn heliopolis_is_https_or_loopback() {
     assert!(super::heliopolis_registry("https://oci.intar.services").is_ok());
     assert!(super::heliopolis_registry("http://127.0.0.1:5000").is_ok());
     assert!(super::heliopolis_registry("http://oci.intar.services").is_err());
+}
+
+#[test]
+fn an_off_answer_is_asked_again_so_a_push_follows_heliopolis_switching_on() {
+    let heliopolis = FakeRegistry::start(missing);
+    let intar = FakeRegistry::start_switching(heliopolis.url.clone(), 1);
+    let pusher = intar.pusher();
+
+    assert!(pusher.heliopolis(None).unwrap().is_none(), "off at first");
+    let (registry, token) = pusher.heliopolis(None).unwrap().expect("on now");
+    assert_eq!(registry.as_str(), format!("{}/", heliopolis.url));
+    assert_eq!(token, "heliopolis-2");
+}
+
+#[test]
+fn a_short_token_is_kept_for_half_its_life() {
+    assert_eq!(super::kept_for(300), Duration::from_secs(240));
+    assert_eq!(super::kept_for(40), Duration::from_secs(20));
 }
