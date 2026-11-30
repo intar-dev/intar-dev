@@ -723,6 +723,14 @@ async fn manifest_put(
             "invalid tag",
         ));
     }
+    // A tag is a root GC never drops, so a budgeted pusher pushes by digest only.
+    if tag.is_some() && request.claims.budget.is_some() {
+        return Ok(oci_error(
+            StatusCode::FORBIDDEN,
+            "DENIED",
+            "a budgeted token pushes manifests by digest",
+        ));
+    }
     let Some(media_type) = request
         .headers
         .get(header::CONTENT_TYPE)

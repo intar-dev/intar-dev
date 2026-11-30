@@ -652,6 +652,16 @@ async fn budgets_count_new_bytes_once() {
         .await;
     assert_eq!(over.status(), StatusCode::FORBIDDEN);
 
+    // A tag would be a root GC never drops: a budgeted token pushes by digest.
+    let fresh = token_with(
+        json!([{ "type": "repository", "name": "machines", "actions": ["push"] }]),
+        json!({ "id": "pipeline-2", "bytes": 1 << 20 }),
+    );
+    let (_, tagged) = registry
+        .push_image(&fresh, "machines", &[], Some("latest"))
+        .await;
+    assert_eq!(tagged.status(), StatusCode::FORBIDDEN);
+
     let too_large = registry
         .push_blob(&pusher("machines"), "machines", &vec![b'd'; (1 << 20) + 1])
         .await;
@@ -1145,4 +1155,29 @@ async fn gc_follows_nested_indexes() {
             "{path}"
         );
     }
+}
+
+/// A token the Worker signs (`apps/web/.../heliopolis-token.workers.test.ts`
+/// signs the same claims with the same key and expects this exact string).
+const WORKER_TOKEN: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2ludGFyLmRldiIsImF1ZCI6ImhlbGlvcG9saXMiLCJzdWIiOiJwaXBlbGluZTpzZXNzaW9uLTEiLCJpYXQiOjE3NjQwMDAwMDAsIm5iZiI6MTc2NDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwLCJhY2Nlc3MiOlt7InR5cGUiOiJyZXBvc2l0b3J5IiwibmFtZSI6Im1hY2hpbmVzIiwiYWN0aW9ucyI6WyJwdXNoIl19XSwiYnVkZ2V0Ijp7ImlkIjoicGlwZWxpbmU6c2Vzc2lvbi0xIiwiYnl0ZXMiOjE3MTc5ODY5MTg0fX0.hSZ3xP5Wnp4_JfICQowM9D4yv3nxX98Mf1fNLyt7XgNNph3NirROrVlusS1YvdbDDr7Ji2pEuSuH1CpokwiODA";
+
+#[test]
+fn verifies_a_token_the_worker_signs() {
+    let verifier =
+        heliopolis::token::Verifier::new(&[PUBLIC.to_owned()], "https://intar.dev", "heliopolis")
+            .expect("verifier");
+    let claims = verifier
+        .verify(WORKER_TOKEN)
+        .expect("the Worker's token verifies");
+    assert_eq!(claims.sub, "pipeline:session-1");
+    let budget = claims.budget.as_ref().expect("budget");
+    assert_eq!(
+        (budget.id.as_str(), budget.bytes),
+        ("pipeline:session-1", 17_179_869_184)
+    );
+    assert!(matches!(
+        claims.grants("machines", "push").as_slice(),
+        [heliopolis::token::Grant::Repository]
+    ));
+    assert!(claims.grants("machines", "pull").is_empty());
 }

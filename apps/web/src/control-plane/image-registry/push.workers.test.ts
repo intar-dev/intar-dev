@@ -2,7 +2,7 @@
 
 import { env } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/d1";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleAgentBootstrap, sha256Hex } from "@/control-plane/auth";
 import { agentBootstrapTokens, agentHosts, machineBuilds, user } from "@/db/schema";
 import { resetD1Database } from "@/test/d1-migrations";
@@ -17,6 +17,7 @@ const encoder = new TextEncoder();
 const BUILD_KEY_HEX = "b".repeat(64);
 const BUILD_KEY = `sha256:${BUILD_KEY_HEX}`;
 let token: string;
+let workerEnv: Cloudflare.Env = env;
 
 async function seedBuilder(id: string): Promise<string> {
   const db = drizzle(env.DB);
@@ -41,7 +42,7 @@ async function call(method: string, path: string, init: { body?: Uint8Array<Arra
   if (body !== undefined && !headers.has("content-length")) headers.set("content-length", String(body.length));
   const response = await handleImageRegistryRequest(new Request(`${ORIGIN}${path}`, {
     method, headers, ...(body === undefined ? {} : { body }),
-  }), env);
+  }), workerEnv);
   if (!response) throw new Error(`no route for ${method} ${path}`);
   return response;
 }
@@ -288,5 +289,116 @@ describe("registry push routes", () => {
     expect(await readKinoPin(pins({ 3: { current: digest } }), 3, "arm64")).toBeNull();
     expect(await readKinoPin(pins({ 3: { current: digest, arm64: { current: digest } } }), 3, "arm64")).toBeNull();
     expect(await readKinoPin(pins({ 3: { current: arm } }), 3)).toBeNull();
+  });
+});
+
+describe("registry push routes with Heliopolis on", () => {
+  /** What the stand-in Heliopolis holds: `<repository>/<digest>` to bytes. */
+  let held: Map<string, Uint8Array<ArrayBuffer>>;
+  let pushes: string[];
+
+  beforeEach(async () => {
+    await resetD1Database();
+    token = await seedBuilder("builder-a");
+    await drizzle(env.DB).insert(machineBuilds).values({
+      buildKey: BUILD_KEY, imageFormat: "intar-image-4", bundleRev: "rev", state: "building", attempt: 2, hostId: "builder-a",
+    });
+    const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey) as ArrayBuffer);
+    workerEnv = {
+      ...env, HELIOPOLIS_URL: "https://heliopolis.test/",
+      HELIOPOLIS_TOKEN_KEY: `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----\n`,
+    } as Cloudflare.Env;
+    held = new Map();
+    pushes = [];
+    // Heliopolis takes a manifest only when every blob it names is held with its size.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      expect(url.origin).toBe("https://heliopolis.test");
+      const [, , repository, kind, digest] = url.pathname.split("/") as [string, string, string, string, string];
+      if (init?.method === "PUT") {
+        pushes.push(`${repository}/${digest}`);
+        const bytes = new Uint8Array(init.body as ArrayBuffer);
+        const manifest = JSON.parse(new TextDecoder().decode(bytes)) as { config: { digest: string; size: number }; layers: { digest: string; size: number }[] };
+        const complete = [manifest.config, ...manifest.layers].every((entry) => held.get(`${repository}/${entry.digest}`)?.length === entry.size);
+        if (!complete) return new Response("{}", { status: 400 });
+        held.set(`${repository}/${digest}`, bytes);
+        return new Response(null, { status: 201 });
+      }
+      const bytes = held.get(`${repository}/${digest}`);
+      expect(kind === "manifests" || kind === "blobs").toBe(true);
+      return bytes ? new Response(bytes, { headers: { "content-length": String(bytes.length) } }) : new Response(null, { status: 404 });
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    workerEnv = env;
+  });
+
+  it("registers a manifest Heliopolis holds and records the result from it", async () => {
+    const image = await machineImage();
+    // Blobs are pushed to Heliopolis, never here.
+    expect((await putBlob(image.blobs[1]!)).status).toBe(410);
+    expect((await call("HEAD", `/blobs/${image.blobs[1]!.digest}`)).status).toBe(410);
+    expect((await putManifest(image.manifest)).response.status).toBe(400);
+    held.set(`machines/${image.blobs[0]!.digest}`, image.blobs[0]!.bytes);
+    const missing = await putManifest(image.manifest);
+    expect(missing.response.status).toBe(409);
+    expect(await missing.response.json()).toMatchObject({ code: "blob_unknown" });
+    for (const pushed of image.blobs) held.set(`machines/${pushed.digest}`, pushed.bytes);
+    const { response, digest } = await putManifest(image.manifest);
+    expect(response.status, await response.clone().text()).toBe(201);
+    expect(pushes.at(-1)).toBe(`machines/${digest}`);
+    expect(await env.VM_IMAGE_REGISTRY_BUCKET.head(`oci/sha256/${digest.slice(7)}`)).toBeNull();
+    const indexed = await env.DB.prepare("SELECT blob_digest FROM registry_manifest_blobs ORDER BY blob_digest").all();
+    expect(indexed.results.map((entry) => entry.blob_digest)).toEqual(image.blobs.map((entry) => entry.digest).sort());
+    const result = await postResult(digest, 2);
+    expect(result.status, await result.clone().text()).toBe(201);
+    expect(await env.DB.prepare("SELECT image_digest FROM machine_builds").first("image_digest")).toBe(digest);
+  });
+
+  it("keeps Kino artifacts in R2", async () => {
+    const config = await blob(JSON.stringify({ guest_contract: 3, version: "1.0.0" }));
+    const binary = await blob("kino binary");
+    await pushBlobs([config, binary], PUBLISH);
+    const { response, digest } = await putManifest(
+      manifestOf("application/vnd.intar.kino.v1", config, KINO_CONFIG_MEDIA_TYPE, [["application/octet-stream", binary]]), PUBLISH);
+    expect(response.status, await response.clone().text()).toBe(201);
+    expect(await env.VM_IMAGE_REGISTRY_BUCKET.head(`oci/sha256/${digest.slice(7)}`)).not.toBeNull();
+    expect(await readKinoPin({ ...workerEnv, KINO_PINS_JSON: JSON.stringify({ 3: { current: digest } }) }, 3))
+      .toEqual({ current: digest, previous: null });
+    expect(pushes).toEqual([]);
+  });
+
+  it("falls back to R2 for what it holds, and answers a Heliopolis failure as one to retry", async () => {
+    const heliopolisEnv = workerEnv;
+    // Pushed to R2 before the cut-over.
+    workerEnv = env;
+    const old = await machineImage();
+    await pushBlobs(old.blobs);
+    const before = (await putManifest(old.manifest)).digest;
+    workerEnv = heliopolisEnv;
+    const calls: string[] = [];
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      calls.push(new URL(input instanceof Request ? input.url : String(input)).pathname);
+      return new Response(null, { status: 503 });
+    });
+    // Heliopolis fails, R2 holds it: the result is recorded.
+    expect((await postResult(before, 2)).status).toBe(201);
+    expect(calls).toContain(`/v2/machines/manifests/${before}`);
+    // Held by neither: a failure to retry, settled, not an invalid manifest.
+    const opened = await call("POST", "/upload-sessions", { body: JSON.stringify({ intent: "image_build" }), headers: { "content-type": "application/json" } });
+    const session = ((await opened.json()) as { session_id: string }).session_id;
+    const fresh = await blob(JSON.stringify((await machineImage(BUILD_KEY, { boot: { cmdline: "fresh" } })).manifest));
+    const refused = await call("PUT", `/manifests/${fresh.digest}`, {
+      body: fresh.bytes, headers: { "x-intar-registry-session": session, "content-type": OCI_MANIFEST_MEDIA_TYPE },
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.headers.get("retry-after")).toBe("10");
+    expect(await refused.json()).toMatchObject({ code: "heliopolis_unavailable" });
+    // Settled writers are deleted; an unsettled one would stay as a hold.
+    expect(await env.DB.prepare("SELECT count(*) AS n FROM image_registry_operation_writers").first("n")).toBe(0);
   });
 });

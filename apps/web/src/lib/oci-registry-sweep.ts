@@ -1,4 +1,5 @@
 import { HEX_RE, DIGEST_RE, OCI_PREFIX } from "@/control-plane/image-registry/push";
+import { type HeliopolisEnv, heliopolisEnabled, heliopolisWriteRoots } from "@/control-plane/image-registry/heliopolis";
 import { KINO_ARTIFACT_TYPE } from "@/generated/constants";
 import { HOST_DESIRED_STATE_SCHEMA_VERSION_V3 } from "@/lib/desired-state-store";
 import { ACTIVE_EXECUTIONS, KEPT_REVISIONS_CTE } from "@/lib/kept-revisions";
@@ -46,6 +47,14 @@ import {
  * pass's gc-run row. An object is deleted only when it is unmarked, older than
  * the age guard, inside `oci/sha256/`, and the pass holds the exclusive sweep
  * lease, which no writer may hold at the same time.
+ *
+ * Heliopolis: once `HELIOPOLIS_URL` is set, machine images are pushed there,
+ * not to R2. A delete pass then writes every machine manifest D1 has a
+ * row of (a row means the image is there) as the root set of Heliopolis's
+ * `machines` (`crates/heliopolis/README.md`, "Garbage collection") before it
+ * removes anything. The R2 sweep goes on for Kino artifacts, specs, and the
+ * machine images pushed to R2 before the copy, and a marked machine object R2
+ * lacks is no fault: it lives in Heliopolis.
  *
  * Fail closed: an unreadable Kino pin set, a malformed root digest, a manifest
  * root without its index row or without blob rows, a marked object the
@@ -115,6 +124,8 @@ export interface OciSweepReport {
   unrootedManifests: number;
   /** A bounded sample of them. */
   unrootedManifestSample: string[];
+  /** Machine manifests written to Heliopolis as its root set; null when Heliopolis is off or the pass wrote none. */
+  heliopolisRoots: number | null;
   /** Manifests whose rows this pass removed. */
   removedManifests: number;
   candidateObjects: number;
@@ -128,7 +139,7 @@ export interface OciSweepReport {
   error: string | null;
 }
 
-export interface OciSweepEnv {
+export interface OciSweepEnv extends HeliopolisEnv {
   DB: D1Database;
   VM_IMAGE_REGISTRY_BUCKET: R2Bucket;
 }
@@ -231,13 +242,31 @@ SELECT code, source, digest FROM (
      AND NOT EXISTS (SELECT 1 FROM registry_manifest_blobs blob WHERE blob.manifest_digest = root.digest))
 LIMIT ${FAULT_SAMPLE}`;
 
-/** Marked digests in (?3, ?4], at most ?5 of them. */
-const MARKED_SQL = `${ROOTS_SQL},
-manifests AS (SELECT DISTINCT digest FROM roots WHERE kind = 'manifest' AND ${validDigest("digest")}),
+const MANIFESTS_CTE = `manifests AS (SELECT DISTINCT digest FROM roots WHERE kind = 'manifest' AND ${validDigest("digest")}),
+machine_manifests AS (SELECT digest FROM manifests WHERE NOT EXISTS (SELECT 1 FROM registry_manifests kino
+  WHERE kino.digest = manifests.digest AND kino.artifact_type = '${KINO_ARTIFACT_TYPE}'))`;
+
+/** Marked digests in (?3, ?4], at most ?5 of them; `machine` when one is part of a machine image. */
+const MARKED_SQL = `${ROOTS_SQL}, ${MANIFESTS_CTE},
 marked(digest) AS (
   SELECT digest FROM roots WHERE ${validDigest("digest")}
-  UNION SELECT blob.blob_digest FROM manifests JOIN registry_manifest_blobs blob ON blob.manifest_digest = manifests.digest)
-SELECT digest FROM marked WHERE digest > ?3 AND digest <= ?4 ORDER BY digest LIMIT ?5`;
+  UNION SELECT blob.blob_digest FROM manifests JOIN registry_manifest_blobs blob ON blob.manifest_digest = manifests.digest),
+machine_marked(digest) AS (
+  SELECT digest FROM machine_manifests
+  UNION SELECT blob.blob_digest FROM machine_manifests JOIN registry_manifest_blobs blob ON blob.manifest_digest = machine_manifests.digest)
+SELECT digest, digest IN (SELECT digest FROM machine_marked) AS machine FROM marked
+ WHERE digest > ?3 AND digest <= ?4 ORDER BY digest LIMIT ?5`;
+
+/**
+ * Heliopolis's root set: every machine manifest D1 has a row of, a superset of
+ * the machine manifest roots (each has a row, or the mark faults). A row
+ * means the image is there, for every reader, and rows of what no root names
+ * go only over several passes, re-checked as they go; so Heliopolis keeps
+ * whatever has a row, and the next set drops what this pass removed.
+ * Heliopolis closes the set over references itself.
+ */
+const MACHINE_ROOTS_SQL = `SELECT digest FROM registry_manifests
+  WHERE artifact_type IS NOT '${KINO_ARTIFACT_TYPE}' ORDER BY digest`;
 
 /**
  * The first ?3 manifests no root names. A young manifest is a root, so each
@@ -333,6 +362,13 @@ export async function runOciSweep(
       report.resumeRequired = true;
       await finishRegistrySweep(admission, { sweepToken, outcome: "failed", error: report.error });
       return report;
+    }
+
+    if (heliopolisEnabled(env)) {
+      // Before any row goes, so a pass that cannot write it changes nothing.
+      const { results } = await env.DB.prepare(MACHINE_ROOTS_SQL).all<{ digest: string }>();
+      await heliopolisWriteRoots(env, results.map((row) => row.digest));
+      report.heliopolisRoots = results.length;
     }
 
     const rowsLeft = await removeUnrootedManifests(env, input, sweepToken, settings, report);
@@ -446,11 +482,17 @@ async function plan(
   const windowEnd = listing.complete ? null : lastHex;
 
   const listed = new Set(objects.flatMap((object) => (object.hex ? [`sha256:${object.hex}`] : [])));
+  const heliopolis = heliopolisEnabled(env);
+  // One more than listed shows a missing object. With Heliopolis on, marked
+  // machine objects R2 lacks may outnumber the listing, and a cut-off mark
+  // would leave listed objects unmarked, so there is no limit (-1).
   const marked = await env.DB.prepare(MARKED_SQL)
-    .bind(cutoff, pinsJson, `sha256:${report.startAfter ?? ""}`, windowEnd === null ? "sha256:g" : `sha256:${windowEnd}`, listed.size + 1)
-    .all<{ digest: string }>();
+    .bind(cutoff, pinsJson, `sha256:${report.startAfter ?? ""}`, windowEnd === null ? "sha256:g" : `sha256:${windowEnd}`, heliopolis ? -1 : listed.size + 1)
+    .all<{ digest: string; machine: number }>();
   const markedSet = new Set(marked.results.map((row) => row.digest));
-  const missing = [...markedSet].filter((digest) => !listed.has(digest));
+  const missing = marked.results
+    .filter((row) => !listed.has(row.digest) && !(heliopolis && row.machine))
+    .map((row) => row.digest);
   for (const digest of missing.slice(0, FAULT_SAMPLE)) {
     report.faults.push({ code: "referenced_object_missing", detail: digest });
   }
@@ -646,7 +688,7 @@ function emptyReport(mode: OciSweepReport["mode"]): OciSweepReport {
   return {
     mode, completed: false, resumeRequired: false, faults: [], startAfter: null, nextStartAfter: null,
     listedObjects: 0, listedBytes: 0, unrecognizedObjects: 0, markedObjects: 0, youngObjects: 0,
-    unrootedManifests: 0, unrootedManifestSample: [], removedManifests: 0,
+    unrootedManifests: 0, unrootedManifestSample: [], heliopolisRoots: null, removedManifests: 0,
     candidateObjects: 0, candidateBytes: 0, candidateSample: [], deletedObjects: 0, deletedBytes: 0,
     revisionCandidates: 0, deletedRevisions: 0, error: null,
   };

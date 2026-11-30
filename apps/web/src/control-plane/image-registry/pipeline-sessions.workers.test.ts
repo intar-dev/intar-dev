@@ -934,6 +934,46 @@ describe("a pipeline recording its image", () => {
     expect((await record(token, image.digest)).status).toBe(201);
   });
 
+  it("registers with Heliopolis on what it pushed there, and records it", async () => {
+    await seedBundle();
+    const token = await session();
+    const before = testEnv;
+    const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey) as ArrayBuffer);
+    testEnv = { ...testEnv, HELIOPOLIS_URL: "https://heliopolis.test",
+      HELIOPOLIS_TOKEN_KEY: `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----\n` } as Cloudflare.Env;
+    // A stand-in Heliopolis holding what the pipeline pushed to it.
+    const held = new Map<string, Uint8Array<ArrayBuffer>>();
+    const github = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin !== "https://heliopolis.test") return github(input, init);
+      const digest = url.pathname.split("/").at(-1)!;
+      if (init?.method === "PUT") {
+        const manifest = JSON.parse(new TextDecoder().decode(init.body as ArrayBuffer)) as { layers: { digest: string }[]; config: { digest: string } };
+        const complete = [manifest.config, ...manifest.layers].every((entry) => held.has(entry.digest));
+        if (complete) held.set(digest, new Uint8Array(init.body as ArrayBuffer));
+        return new Response(null, { status: complete ? 201 : 400 });
+      }
+      const bytes = held.get(digest);
+      return bytes ? new Response(bytes) : new Response(null, { status: 404 });
+    });
+    try {
+      const image = await machineImage(KEY_HEX);
+      await refusal(await putBlob(image.blobs[1]!, token), 410, "heliopolis");
+      held.set(image.blobs[0]!.digest, image.blobs[0]!.bytes);
+      await refusal(await putManifest(image.manifest, token), 409, "blob_unknown");
+      for (const pushed of image.blobs) held.set(pushed.digest, pushed.bytes);
+      expect((await putManifest(image.manifest, token)).status).toBe(201);
+      // Its bytes count against its Heliopolis token's budget: the Worker charges nothing.
+      expect(await bytesPut()).toBe(0);
+      expect((await record(token, image.digest)).status).toBe(201);
+      expect(await rows()).toEqual([expect.objectContaining({ imageDigest: image.digest })]);
+    } finally {
+      testEnv = before;
+    }
+  });
+
   it("gives a local arm64 run of its revision its own scope's arm64 images and no other", async () => {
     await seedBundle();
     const token = await session();
