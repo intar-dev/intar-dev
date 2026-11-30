@@ -1002,6 +1002,40 @@ fn an_off_answer_is_asked_again_so_a_push_follows_heliopolis_switching_on() {
 }
 
 #[test]
+fn a_gone_blob_route_sends_the_blobs_to_heliopolis_that_switched_on_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, blobs) = image(dir.path());
+    let heliopolis = FakeRegistry::start(missing);
+    // Off for the first ask; intar's blob route is gone by then.
+    let intar =
+        FakeRegistry::start_naming_after(Some(heliopolis.url.clone()), 1, |request, seen| {
+            if request.path.contains("/blobs/") {
+                (410, r#"{"code":"heliopolis"}"#.to_owned())
+            } else {
+                missing(request, seen)
+            }
+        });
+
+    intar
+        .pusher()
+        .push_build(dir.path(), &manifest, "b-1", 1, Architecture::Amd64)
+        .unwrap();
+
+    let uploads = heliopolis
+        .calls()
+        .iter()
+        .filter(|call| call.method == "POST")
+        .count();
+    assert_eq!(uploads, blobs.len(), "every blob went to Heliopolis");
+    assert!(
+        intar
+            .calls()
+            .iter()
+            .any(|call| call.path.contains("/manifests/"))
+    );
+}
+
+#[test]
 fn a_short_token_is_kept_for_half_its_life() {
     assert_eq!(super::kept_for(300), Duration::from_secs(240));
     assert_eq!(super::kept_for(40), Duration::from_secs(20));

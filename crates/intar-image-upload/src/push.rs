@@ -438,10 +438,33 @@ impl RegistryPusher {
         Ok(serde_json::from_str::<Recorded>(&body)?.image_digest)
     }
 
-    /// HEAD each blob and PUT the missing ones, [`BLOB_CONCURRENCY`] at a
-    /// time; the first failure stops the rest.
+    /// HEAD each blob and PUT the missing ones, to Heliopolis when intar
+    /// names it. intar answers its own blob route with 410 once Heliopolis
+    /// is on, so a push that heard "off" just before asks again and sends
+    /// the blobs there.
     fn push_blobs(&self, session: &Session, blobs: &Path, digests: &[OciDigest]) -> Result<()> {
         let heliopolis = self.heliopolis(None)?.is_some();
+        match self.push_blobs_to(session, blobs, digests, heliopolis) {
+            Err(Error::HttpStatus { status, .. })
+                if !heliopolis
+                    && status == StatusCode::GONE
+                    && self.heliopolis(None)?.is_some() =>
+            {
+                self.push_blobs_to(session, blobs, digests, true)
+            }
+            pushed => pushed,
+        }
+    }
+
+    /// [`Self::push_blobs`] to one place, [`BLOB_CONCURRENCY`] at a time;
+    /// the first failure stops the rest.
+    fn push_blobs_to(
+        &self,
+        session: &Session,
+        blobs: &Path,
+        digests: &[OciDigest],
+        heliopolis: bool,
+    ) -> Result<()> {
         let concurrency = if heliopolis {
             HELIOPOLIS_BLOB_CONCURRENCY
         } else {
