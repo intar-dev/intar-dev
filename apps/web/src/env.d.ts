@@ -30,6 +30,11 @@ declare global {
       SCENARIO_RUN_KEY_ENCRYPTION_SECRET: string;
       REGISTRY_PUBLISH_TOKEN: string;
       /**
+       * The Ed25519 private key (PKCS#8 PEM) that signs Heliopolis tokens.
+       * While it is unset, `/heliopolis/token` answers 404.
+       */
+      HELIOPOLIS_TOKEN_KEY?: string;
+      /**
        * The intar-image-cli release the compiler descriptor names, and its
        * release tarball sha256 per target as JSON, e.g. {"linux_amd64":"<hex>"}.
        * While either is empty the descriptor answers 503. The deploy injects
