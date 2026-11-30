@@ -204,12 +204,22 @@ impl Store {
     /// `Retry-After` says or longer each time. The last answer is the caller's.
     async fn send(&self, what: &str, request: impl Fn() -> RequestBuilder) -> Result<Response> {
         let mut wait = THROTTLED_WAIT;
-        for _ in 1..THROTTLED_TRIES {
+        for attempt in 1..THROTTLED_TRIES {
             let response = request().send().await.with_context(|| what.to_owned())?;
             if !throttled(response.status()) {
                 return Ok(response);
             }
-            tokio::time::sleep(retry_after(&response).unwrap_or(wait)).await;
+            let pause = retry_after(&response).unwrap_or(wait);
+            tracing::warn!(
+                event = "s3.throttled",
+                request = what,
+                status = response.status().as_u16(),
+                attempt,
+                of = THROTTLED_TRIES,
+                wait_ms = pause.as_millis(),
+                "S3 throttled a request; sending it again"
+            );
+            tokio::time::sleep(pause).await;
             wait *= 2;
         }
         request().send().await.with_context(|| what.to_owned())

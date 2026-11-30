@@ -4095,6 +4095,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tracing",
  "zstd",
 ]
 
@@ -4115,6 +4116,8 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
+ "tracing",
+ "tracing-subscriber",
  "zpm",
 ]
 
@@ -4143,6 +4146,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "tracing",
  "url",
 ]
 

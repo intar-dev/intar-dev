@@ -195,6 +195,13 @@ pub fn build_cluster_images(request: &ClusterBuildRequest) -> Result<ClusterBuil
         &log_path,
         format!("== cluster {} ==\n", plan.cluster_key.as_str()),
     )?;
+    tracing::info!(
+        cluster_key = plan.cluster_key.as_str(),
+        arch = arch.debian(),
+        nodes = plan.nodes.len(),
+        talos = plan.cluster.talos.as_str(),
+        "cluster build: fetching the Talos release files"
+    );
     let cache = config
         .layered
         .talos_cache_root
@@ -212,9 +219,18 @@ pub fn build_cluster_images(request: &ClusterBuildRequest) -> Result<ClusterBuil
         .tempdir_in(&config.work_root)?;
     fs::set_permissions(work.path(), fs::Permissions::from_mode(0o700))?;
 
+    tracing::info!("cluster build: baking the nodes");
     let started = Instant::now();
     let baked = bake::bake(&plan, &files, config, arch, work.path(), &log_path)?;
+    tracing::info!(
+        seconds = started.elapsed().as_secs_f64(),
+        "cluster build: nodes baked; waking them once more"
+    );
     let wake_seconds = bake::wake(&plan, &files, config, arch, work.path(), &log_path, &baked)?;
+    tracing::info!(
+        seconds = wake_seconds,
+        "cluster build: woken; writing the node images"
+    );
     let mut images = BTreeMap::new();
     for node in &plan.nodes {
         let raw = baked.disks.get(&node.name).context("baked disk")?;
@@ -238,6 +254,10 @@ pub fn build_cluster_images(request: &ClusterBuildRequest) -> Result<ClusterBuil
         fs::remove_file(raw)?;
     }
     let bake_seconds = started.elapsed().as_secs_f64();
+    tracing::info!(
+        seconds = bake_seconds,
+        "cluster build: node images written; building the management machine"
+    );
 
     let started = Instant::now();
     let management = plan_cluster_management(&request.bundle, &plan.scenario, &plan.management)?;
@@ -268,13 +288,19 @@ pub fn build_cluster_images(request: &ClusterBuildRequest) -> Result<ClusterBuil
         &request.output_dir,
     )?;
     images.insert(plan.management.clone(), (management.build_key, image));
+    let management_seconds = started.elapsed().as_secs_f64();
+    tracing::info!(
+        seconds = management_seconds,
+        images = images.len(),
+        "cluster build: management machine written"
+    );
     Ok(ClusterBuildOutput {
         cluster_key: plan.cluster_key,
         images,
         log_path,
         bake_seconds,
         wake_seconds,
-        management_seconds: started.elapsed().as_secs_f64(),
+        management_seconds,
     })
 }
 

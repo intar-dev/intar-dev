@@ -51,7 +51,8 @@ async fn daemon() -> Result<()> {
     let _telemetry = intar_observability::init(
         "intar-builder",
         env!("CARGO_PKG_VERSION"),
-        "intar_builder=info,warn",
+        // The image crates log each build and push phase at INFO.
+        "intar_builder=info,intar_image_build=info,intar_image_upload=info,warn",
         true,
     )?;
     match Cli::parse().command {

@@ -93,6 +93,17 @@ struct BundleCommand {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Progress goes to stderr: stdout carries the `key=value` lines a
+    // workflow reads. `RUST_LOG` narrows or widens it.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_target(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
     let result = match cli.command {
         Command::Validate(args) => validate_command(&args),
         Command::Fmt(args) => fmt_command(&args),

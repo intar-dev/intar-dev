@@ -97,6 +97,10 @@ pub(crate) fn bake(
         node_configs.insert(node.name.clone(), file);
     }
 
+    tracing::info!(
+        nodes = plan.nodes.len(),
+        "bake: configs generated; starting the nodes"
+    );
     let hub = LabHub::start(&work.join("lab.sock"))?;
     let mut disks = BTreeMap::new();
     let mut vms = Vec::new();
@@ -136,6 +140,7 @@ pub(crate) fn bake(
         .copied()
         .context("the control plane has no API port")?;
 
+    tracing::info!("bake: nodes started; applying their configs");
     // Maintenance mode answers on each node's own forward, unauthenticated.
     for node in &plan.nodes {
         let local = format!("127.0.0.1:{}", api_ports[&node.name]);
@@ -159,6 +164,7 @@ pub(crate) fn bake(
     let cp_local = format!("127.0.0.1:{cp_api}");
     talosctl.run(&["config", "endpoint", &cp_local])?;
     talosctl.run(&["config", "node", &cp])?;
+    tracing::info!("bake: bootstrapping the control plane");
     talosctl.retry(&["bootstrap"], deadline, "bootstrapping the control plane")?;
 
     let lab_kubeconfig = config_dir.join("kubeconfig.lab");
@@ -198,7 +204,9 @@ pub(crate) fn bake(
         deadline,
         "pointing flannel at the control plane",
     )?;
+    tracing::info!("bake: waiting for the cluster to turn healthy");
     healthy(&talosctl, plan, deadline)?;
+    tracing::info!("bake: cluster healthy");
     kubectl.run(&[
         "-n",
         "kube-system",
@@ -232,6 +240,7 @@ pub(crate) fn bake(
     lab_talosctl.run(&["config", "node", &cp])?;
 
     thread::sleep(SETTLE.min(remaining(deadline)?));
+    tracing::info!("bake: shutting the nodes down");
     // Workers first, the control plane last; no drain, so pods restart in
     // place at wake.
     for node in plan.nodes.iter().rev() {
