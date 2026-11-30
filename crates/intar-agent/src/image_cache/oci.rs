@@ -338,8 +338,11 @@ impl OciRegistry {
             registry: Some(registry),
             token: granted.token,
             holds,
-            until: Instant::now()
-                + Duration::from_secs(granted.expires_in).saturating_sub(TOKEN_MARGIN),
+            // Half its life when it is that short: it ends with the agent's JWT.
+            until: Instant::now() + {
+                let lifetime = Duration::from_secs(granted.expires_in);
+                lifetime.saturating_sub(TOKEN_MARGIN).max(lifetime / 2)
+            },
         })
     }
 
