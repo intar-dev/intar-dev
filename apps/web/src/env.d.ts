@@ -35,6 +35,12 @@ declare global {
        */
       HELIOPOLIS_TOKEN_KEY?: string;
       /**
+       * Heliopolis's base URL. Set together with HELIOPOLIS_TOKEN_KEY, it
+       * moves image pushes there: the blob routes answer 410, a manifest PUT
+       * registers a manifest Heliopolis holds, and push reads come from it.
+       */
+      HELIOPOLIS_URL?: string;
+      /**
        * The intar-image-cli release the compiler descriptor names, and its
        * release tarball sha256 per target as JSON, e.g. {"linux_amd64":"<hex>"}.
        * While either is empty the descriptor answers 503. The deploy injects
