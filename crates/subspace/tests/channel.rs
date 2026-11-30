@@ -419,3 +419,256 @@ async fn asks_for_the_app_release_of_this_computer_without_a_sign_in() {
         assert_eq!(release, None);
     }
 }
+
+/// A stand-in for intar's `/heliopolis/token` and `/v2`, and for Heliopolis.
+#[derive(Default)]
+struct Registries {
+    /// What the token route answers: 200 issues a token.
+    token_status: u16,
+    issued: u32,
+    /// Heliopolis takes this token only.
+    current: String,
+    heliopolis: HashMap<String, Vec<u8>>,
+    worker: HashMap<String, Vec<u8>>,
+    /// Paths intar's `/v2` was asked for.
+    worker_paths: Vec<String>,
+    /// Authorization headers Heliopolis saw.
+    heliopolis_auth: Vec<String>,
+    heliopolis_origin: String,
+    /// Issue tokens Heliopolis does not take.
+    stale: bool,
+}
+type SharedRegistries = Arc<Mutex<Registries>>;
+
+fn last_segment(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+async fn serve_registries() -> (Subspace, SharedRegistries) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let shared = SharedRegistries::default();
+    shared.lock().expect("lock").token_status = 200;
+
+    async fn heliopolis(
+        State(shared): State<SharedRegistries>,
+        Path(path): Path<String>,
+        headers: HeaderMap,
+    ) -> Result<Vec<u8>, StatusCode> {
+        let mut registries = shared.lock().expect("lock");
+        let auth = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        registries.heliopolis_auth.push(auth.clone());
+        if auth != format!("Bearer {}", registries.current) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        assert!(
+            path.starts_with("machines/manifests/") || path.starts_with("machines/blobs/"),
+            "{path}"
+        );
+        registries
+            .heliopolis
+            .get(&last_segment(&path))
+            .cloned()
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listen");
+    let origin = format!("http://{}", listener.local_addr().expect("address"));
+    shared.lock().expect("lock").heliopolis_origin = origin;
+    let app = Router::new()
+        .route("/v2/{*path}", get(heliopolis))
+        .with_state(Arc::clone(&shared));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    async fn token(
+        State(shared): State<SharedRegistries>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        assert_eq!(
+            headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer access-1")
+        );
+        let mut registries = shared.lock().expect("lock");
+        if registries.token_status != 200 {
+            return (
+                StatusCode::from_u16(registries.token_status).expect("status"),
+                Json(json!({})),
+            );
+        }
+        registries.issued += 1;
+        let token = format!("heliopolis-{}", registries.issued);
+        if !registries.stale {
+            registries.current.clone_from(&token);
+        }
+        (
+            StatusCode::OK,
+            Json(json!({ "token": token, "expires_in": 300,
+            "registry": registries.heliopolis_origin })),
+        )
+    }
+    async fn worker(
+        State(shared): State<SharedRegistries>,
+        Path(path): Path<String>,
+    ) -> Result<Vec<u8>, StatusCode> {
+        let mut registries = shared.lock().expect("lock");
+        registries.worker_paths.push(path.clone());
+        registries
+            .worker
+            .get(&last_segment(&path))
+            .cloned()
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listen");
+    let base: Url = format!("http://{}", listener.local_addr().expect("address"))
+        .parse()
+        .expect("url");
+    let app = Router::new()
+        .route("/heliopolis/token", get(token))
+        .route("/v2/{*path}", get(worker))
+        .with_state(Arc::clone(&shared));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let channel = Subspace::new(
+        reqwest::Client::new(),
+        base,
+        Tokens {
+            access_token: "access-1".into(),
+            refresh_token: None,
+            expires_at: u64::MAX,
+        },
+    );
+    (channel, shared)
+}
+
+const IMAGE: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const OLD_IMAGE: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+const BLOB: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+async fn body(channel: &Subspace, image: &str, kind: &str, digest: &str) -> Result<Vec<u8>, Error> {
+    Ok(channel
+        .machine(image, kind, digest)
+        .await?
+        .bytes()
+        .await?
+        .to_vec())
+}
+
+#[tokio::test]
+async fn reads_a_machine_image_from_heliopolis_or_whole_from_intar() {
+    let (channel, shared) = serve_registries().await;
+    {
+        let mut registries = shared.lock().expect("lock");
+        registries
+            .heliopolis
+            .insert(IMAGE.into(), b"manifest".to_vec());
+        registries.heliopolis.insert(BLOB.into(), b"blob".to_vec());
+        registries
+            .worker
+            .insert(OLD_IMAGE.into(), b"old manifest".to_vec());
+        registries.worker.insert(BLOB.into(), b"old blob".to_vec());
+    }
+
+    // Heliopolis holds IMAGE: all of it comes from there.
+    assert_eq!(
+        body(&channel, IMAGE, "manifests", IMAGE)
+            .await
+            .expect("manifest"),
+        b"manifest"
+    );
+    assert_eq!(
+        body(&channel, IMAGE, "blobs", BLOB).await.expect("blob"),
+        b"blob"
+    );
+    // It lacks OLD_IMAGE, pushed before the copy: all of it comes from intar.
+    assert_eq!(
+        body(&channel, OLD_IMAGE, "manifests", OLD_IMAGE)
+            .await
+            .expect("old"),
+        b"old manifest"
+    );
+    assert_eq!(
+        body(&channel, OLD_IMAGE, "blobs", BLOB)
+            .await
+            .expect("old blob"),
+        b"old blob"
+    );
+
+    {
+        let registries = shared.lock().expect("lock");
+        let old_hex = &OLD_IMAGE["sha256:".len()..];
+        assert_eq!(
+            registries.worker_paths,
+            vec![
+                format!("machines/{old_hex}/manifests/{OLD_IMAGE}"),
+                format!("machines/{old_hex}/blobs/{BLOB}"),
+            ]
+        );
+        assert_eq!(registries.issued, 2, "one token per image");
+        assert!(
+            registries
+                .heliopolis_auth
+                .iter()
+                .all(|auth| auth.starts_with("Bearer heliopolis-")),
+            "the sign-in never goes to the registry: {:?}",
+            registries.heliopolis_auth
+        );
+    }
+
+    // An ended token is renewed once.
+    shared.lock().expect("lock").current = "gone".into();
+    assert_eq!(
+        body(&channel, IMAGE, "blobs", BLOB).await.expect("renewed"),
+        b"blob"
+    );
+    assert_eq!(shared.lock().expect("lock").issued, 3);
+
+    // A fresh token refused too fails the fetch, after one renewal.
+    {
+        let mut registries = shared.lock().expect("lock");
+        registries.stale = true;
+        registries.current = "gone".into();
+    }
+    let error = body(&channel, IMAGE, "blobs", BLOB)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(error, Error::Refused { status: 401, .. }),
+        "{error}"
+    );
+    assert_eq!(shared.lock().expect("lock").issued, 4);
+}
+
+#[tokio::test]
+async fn only_a_missing_token_route_sends_a_machine_image_to_intar() {
+    let (channel, shared) = serve_registries().await;
+    shared
+        .lock()
+        .expect("lock")
+        .worker
+        .insert(IMAGE.into(), b"manifest".to_vec());
+
+    shared.lock().expect("lock").token_status = 503;
+    let error = body(&channel, IMAGE, "manifests", IMAGE)
+        .await
+        .expect_err("token route fails");
+    assert!(
+        matches!(error, Error::Refused { status: 503, .. }),
+        "{error}"
+    );
+    assert!(shared.lock().expect("lock").worker_paths.is_empty());
+
+    shared.lock().expect("lock").token_status = 404;
+    assert_eq!(
+        body(&channel, IMAGE, "manifests", IMAGE)
+            .await
+            .expect("off"),
+        b"manifest"
+    );
+}

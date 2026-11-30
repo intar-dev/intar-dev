@@ -87,6 +87,16 @@
       },
     },
     {
+      // Heliopolis token requests per client IP: one per image a host or the
+      // desktop app pulls, so above what a host warming its images sends.
+      "name": "HELIOPOLIS_TOKEN_RATE_LIMITER",
+      "namespace_id": "88427094",
+      "simple": {
+        "limit": 600,
+        "period": 60,
+      },
+    },
+    {
       // Blob, manifest and result calls of one pipeline upload session. An
       // image is a layer per 4 MiB, each a HEAD and a PUT, eight at a time:
       // the limit is above what one push can send, not near it.

@@ -962,7 +962,7 @@ function stored(hex: string): Response {
 
 /** With Heliopolis on, machine image blobs are pushed there and never here. */
 function blobsMoved(): Response {
-  return jsonResponse({ error: "machine image blobs are pushed to Heliopolis", code: "heliopolis" }, 410);
+  return jsonResponse({ error: "machine image blobs are pushed to Heliopolis now: upgrade intar-image-cli (or the builder) to a release that asks /heliopolis/token", code: "heliopolis" }, 410);
 }
 
 function invalid(error: string): Response {
