@@ -16,6 +16,10 @@ jsonwebtoken.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider", "stream"] }
 rustls = { workspace = true, features = ["ring", "std"] }
+# The HTTPS server; rustls-acme's acceptor plugs into it.
+axum-server = { version = "=0.8.0", default-features = false }
+# Let's Encrypt certificates over TLS-ALPN-01, served by axum-server.
+rustls-acme = { version = "=0.15.4", default-features = false, features = ["ring", "tls12", "webpki-roots", "axum"] }
 # Sans-IO SigV4 signing; the requests go out through reqwest.
 rusty-s3 = { version = "=0.12.0", default-features = false, features = ["rustcrypto", "full"] }
 serde.workspace = true

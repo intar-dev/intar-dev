@@ -1,14 +1,17 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use futures_util::StreamExt as _;
 use heliopolis::{App, Settings, s3::Store, token::Verifier};
 
 /// Intar's OCI registry on S3.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    /// Where to serve: plain HTTP, or HTTPS with `--tls-domain`.
     #[arg(long, env = "HELIOPOLIS_LISTEN", default_value = "127.0.0.1:5000")]
     listen: String,
     #[arg(long, env = "HELIOPOLIS_S3_ENDPOINT")]
@@ -52,6 +55,17 @@ struct Args {
     gc_grace_secs: u64,
     #[arg(long, env = "HELIOPOLIS_ROOTS_MAX_AGE_SECS", default_value_t = 12 * 3600)]
     roots_max_age_secs: u64,
+    /// Serve HTTPS for this domain with a Let's Encrypt certificate that
+    /// Heliopolis gets and renews itself (TLS-ALPN-01, so `listen` is port
+    /// 443 and reachable), kept in `<state_dir>/acme`. Without it, plain HTTP.
+    #[arg(long, env = "HELIOPOLIS_TLS_DOMAIN")]
+    tls_domain: Option<String>,
+    /// The ACME account's contact, `mailto:…`.
+    #[arg(long, env = "HELIOPOLIS_TLS_CONTACT")]
+    tls_contact: Option<String>,
+    /// Let's Encrypt's staging directory, for a trial run.
+    #[arg(long, env = "HELIOPOLIS_TLS_STAGING")]
+    tls_staging: bool,
     /// `report` logs what a pass would delete; `delete` deletes it.
     #[arg(long, env = "HELIOPOLIS_GC_MODE", default_value = "report", value_parser = ["report", "delete"])]
     gc_mode: String,
@@ -83,7 +97,7 @@ async fn main() -> Result<()> {
             issuer: args.token_issuer,
             audience: args.token_audience,
             realm: args.token_realm,
-            state_dir: args.state_dir,
+            state_dir: args.state_dir.clone(),
             max_blob_bytes: args.max_blob_bytes,
             max_spool_bytes: args.max_spool_bytes,
             gc_grace: Duration::from_secs(args.gc_grace_secs),
@@ -115,23 +129,63 @@ async fn main() -> Result<()> {
         }
     });
 
-    let listener = tokio::net::TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("binding {}", args.listen))?;
-    tracing::info!(listen = %args.listen, "heliopolis is serving");
-    axum::serve(listener, heliopolis::router(app))
-        .with_graceful_shutdown(async {
-            let Ok(mut term) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            else {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            };
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
+    let router = heliopolis::router(app);
+    let Some(domain) = args.tls_domain else {
+        let listener = tokio::net::TcpListener::bind(&args.listen)
+            .await
+            .with_context(|| format!("binding {}", args.listen))?;
+        tracing::info!(listen = %args.listen, "heliopolis is serving");
+        return axum::serve(listener, router)
+            .with_graceful_shutdown(terminated())
+            .await
+            .context("serving");
+    };
+
+    let address: SocketAddr = args
+        .listen
+        .parse()
+        .with_context(|| format!("listen {} is no socket address", args.listen))?;
+    let mut acme = rustls_acme::AcmeConfig::new([domain.clone()])
+        .contact(args.tls_contact)
+        .cache(rustls_acme::caches::DirCache::new(
+            args.state_dir.join("acme"),
+        ))
+        .directory_lets_encrypt(!args.tls_staging)
+        .state();
+    let acceptor = acme.axum_acceptor(acme.default_rustls_config());
+    // Orders and renews the certificate; each step is logged.
+    tokio::spawn(async move {
+        while let Some(step) = acme.next().await {
+            match step {
+                Ok(step) => tracing::info!(event = "tls.acme", ?step),
+                Err(error) => tracing::error!(event = "tls.acme", error = %error),
             }
-        })
+        }
+    });
+    let handle = axum_server::Handle::new();
+    let stop = handle.clone();
+    tokio::spawn(async move {
+        terminated().await;
+        stop.graceful_shutdown(Some(Duration::from_secs(30)));
+    });
+    tracing::info!(listen = %address, %domain, "heliopolis is serving HTTPS");
+    axum_server::bind(address)
+        .acceptor(acceptor)
+        .handle(handle)
+        .serve(router.into_make_service())
         .await
         .context("serving")
+}
+
+/// SIGTERM or Ctrl-C.
+async fn terminated() {
+    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
 }
