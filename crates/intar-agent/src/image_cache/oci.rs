@@ -1,5 +1,11 @@
 //! The `/v2` pull client and the blob store (#312 §7.4).
 //!
+//! Machine images come from Heliopolis (`crates/heliopolis`) once the
+//! control plane names it: `/heliopolis/token` answers a pull token for one
+//! image and the registry, or 404 while Heliopolis is off. An image that
+//! Heliopolis does not hold, pushed to R2 before the copy, comes from the
+//! Worker's `/v2` as before, and so do Kino and specs.
+//!
 //! Everything the agent pulls is content-addressed: a manifest or blob is
 //! kept only after its bytes hash to the digest it was asked for, as
 //! `<cache>/oci/sha256/<hex>`. A file in the store is therefore what its name
@@ -33,8 +39,10 @@ const MAX_KINO_BYTES: u64 = 15 * 1024 * 1024;
 const MAX_BOOT_LAYER_BYTES: u64 = 256 * 1024 * 1024;
 /// Disk chunks are 4 MiB; one over this is not a chunk this agent reads.
 const MAX_DISK_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-/// A registry token lives 15 minutes; it is renewed this long before its end.
+/// A registry token lives minutes; it is renewed this long before its end.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
+/// How long a 404 from `/heliopolis/token` (Heliopolis is off) is kept.
+const HELIOPOLIS_OFF_FOR: Duration = Duration::from_secs(60);
 /// Blobs of one image pulled at once; each still takes a global transfer slot.
 const BLOB_FANOUT: usize = 4;
 const SERVICE: &str = "intar.dev";
@@ -90,8 +98,50 @@ pub(crate) struct OciRegistry {
     client: reqwest::Client,
     agent_jwt: AgentJwt,
     token: Mutex<Option<(String, Instant)>>,
+    /// Per machine image: whether Heliopolis serves it, under which token.
+    heliopolis: Mutex<HashMap<OciDigest, Grant>>,
     /// One writer per blob: the warmer and a launch may want the same one.
     blob_locks: Mutex<HashMap<OciDigest, Arc<Mutex<()>>>>,
+}
+
+/// Where a manifest or blob is read.
+#[derive(Clone, Debug)]
+pub(crate) enum Repository {
+    /// The Worker's `/v2/<name>`: Kino and specs.
+    Worker(&'static str),
+    /// The machine image of this digest: from Heliopolis when it holds it,
+    /// else from the Worker's `/v2/machines/<hex>`.
+    Machine(OciDigest),
+}
+
+/// What `/heliopolis/token` answered for one image, kept until `until`.
+#[derive(Clone)]
+struct Grant {
+    /// None while Heliopolis is off.
+    registry: Option<reqwest::Url>,
+    token: String,
+    /// Heliopolis holds the image's manifest, so its blobs too.
+    holds: bool,
+    until: Instant,
+}
+
+/// The registry `/heliopolis/token` names: https, or http on loopback for a
+/// local run. Only Heliopolis tokens are ever sent there.
+fn heliopolis_registry(text: &str) -> Result<reqwest::Url> {
+    let url =
+        reqwest::Url::parse(text).with_context(|| format!("the Heliopolis registry {text}"))?;
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        "the Heliopolis registry {text} is not https"
+    );
+    Ok(url)
 }
 
 /// A machine image in the blob store, ready to hand to jailerd.
@@ -141,6 +191,7 @@ impl OciRegistry {
             client,
             agent_jwt,
             token: Mutex::new(None),
+            heliopolis: Mutex::new(HashMap::new()),
             blob_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -191,14 +242,145 @@ impl OciRegistry {
         Ok(granted.token)
     }
 
-    /// GET with the registry token; a 401 gets one fresh token and one retry.
-    async fn get(&self, path: &str, range_from: u64) -> Result<reqwest::Response> {
-        let url = self.url(path)?;
+    /// Where machine image `image` is read: Heliopolis's registry and a
+    /// pull token, or None for the Worker's `/v2`. Heliopolis grants an
+    /// image's blobs only through a manifest it holds, so an image it lacks
+    /// is read from the Worker whole. Kept until shortly before the token
+    /// ends; `failed` renews it, unless another pull did already.
+    async fn heliopolis(
+        &self,
+        image: &OciDigest,
+        failed: Option<&str>,
+    ) -> Result<Option<(reqwest::Url, String)>> {
+        let mut grants = self.heliopolis.lock().await;
+        let now = Instant::now();
+        grants.retain(|_, grant| now < grant.until);
+        let kept = grants
+            .get(image)
+            .filter(|grant| failed.is_none_or(|failed| failed != grant.token))
+            .cloned();
+        let grant = match kept {
+            Some(grant) => grant,
+            None => {
+                let grant = self.heliopolis_grant(image).await?;
+                grants.insert(image.clone(), grant.clone());
+                grant
+            }
+        };
+        Ok(grant
+            .registry
+            .filter(|_| grant.holds)
+            .map(|registry| (registry, grant.token)))
+    }
+
+    /// Asks `/heliopolis/token` for a pull token of `image`, and Heliopolis
+    /// whether it holds the manifest. Only a 404 means Heliopolis is off:
+    /// anything else may pass on a retry, and an image pushed to Heliopolis
+    /// is not in R2.
+    async fn heliopolis_grant(&self, image: &OciDigest) -> Result<Grant> {
+        #[derive(serde::Deserialize)]
+        struct TokenResponse {
+            token: String,
+            expires_in: u64,
+            registry: String,
+        }
+        let jwt = (self.agent_jwt)()
+            .await
+            .context("agent access for the registry")?;
+        let mut url = self.url("/heliopolis/token")?;
+        url.query_pairs_mut()
+            .append_pair("scope", "repository:machines:pull")
+            .append_pair("digest", image.as_str());
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(jwt)
+            .send()
+            .await
+            .context("GET /heliopolis/token")?;
+        let granted: TokenResponse = match response.status() {
+            StatusCode::NOT_FOUND => {
+                return Ok(Grant {
+                    registry: None,
+                    token: String::new(),
+                    holds: false,
+                    until: Instant::now() + HELIOPOLIS_OFF_FOR,
+                });
+            }
+            status if status.is_success() => {
+                response.json().await.context("Heliopolis token response")?
+            }
+            status => bail!("Heliopolis token request failed with HTTP {status}"),
+        };
+        ensure!(!granted.token.is_empty(), "Heliopolis token is empty");
+        let registry = heliopolis_registry(&granted.registry)?;
+        let path = format!("/v2/machines/manifests/{}", image.as_str());
+        let head = self
+            .client
+            .head(
+                registry
+                    .join(&path)
+                    .with_context(|| format!("registry path {path}"))?,
+            )
+            .bearer_auth(&granted.token)
+            .send()
+            .await
+            .with_context(|| format!("HEAD {path}"))?;
+        let holds = match head.status() {
+            status if status.is_success() => true,
+            StatusCode::NOT_FOUND => false,
+            StatusCode::UNAUTHORIZED => {
+                bail!("image_denied: HEAD {path} was refused with a fresh Heliopolis token")
+            }
+            status => bail!("HEAD {path} failed with HTTP {status}"),
+        };
+        Ok(Grant {
+            registry: Some(registry),
+            token: granted.token,
+            holds,
+            // Half its life when it is that short: it ends with the agent's JWT.
+            until: Instant::now() + {
+                let lifetime = Duration::from_secs(granted.expires_in);
+                lifetime.saturating_sub(TOKEN_MARGIN).max(lifetime / 2)
+            },
+        })
+    }
+
+    /// GET a manifest or blob (`kind`) of `repository` with its token; a 401
+    /// gets one fresh token and one retry.
+    async fn get(
+        &self,
+        repository: &Repository,
+        kind: &str,
+        digest: &OciDigest,
+        range_from: u64,
+    ) -> Result<reqwest::Response> {
+        let mut failed: Option<String> = None;
+        let mut path = String::new();
         for refresh in [false, true] {
-            let mut request = self
-                .client
-                .get(url.clone())
-                .bearer_auth(self.token(refresh).await?);
+            let (url, token) = match repository {
+                Repository::Machine(image) => {
+                    match self.heliopolis(image, failed.as_deref()).await? {
+                        Some((registry, token)) => {
+                            path = format!("/v2/machines/{kind}/{}", digest.as_str());
+                            let url = registry
+                                .join(&path)
+                                .with_context(|| format!("registry path {path}"))?;
+                            (url, token)
+                        }
+                        None => {
+                            path =
+                                format!("/v2/machines/{}/{kind}/{}", image.hex(), digest.as_str());
+                            (self.url(&path)?, self.token(refresh).await?)
+                        }
+                    }
+                }
+                Repository::Worker(name) => {
+                    path = format!("/v2/{name}/{kind}/{}", digest.as_str());
+                    (self.url(&path)?, self.token(refresh).await?)
+                }
+            };
+            let mut request = self.client.get(url).bearer_auth(&token);
             if range_from > 0 {
                 request = request.header(reqwest::header::RANGE, format!("bytes={range_from}-"));
             }
@@ -207,7 +389,7 @@ impl OciRegistry {
                 .await
                 .with_context(|| format!("GET {path}"))?;
             match response.status() {
-                StatusCode::UNAUTHORIZED if !refresh => continue,
+                StatusCode::UNAUTHORIZED if !refresh => failed = Some(token),
                 // A denied grant looks exactly like an unknown object.
                 StatusCode::NOT_FOUND => {
                     bail!("image_not_found: {path} is unknown or not granted to this host")
@@ -220,11 +402,14 @@ impl OciRegistry {
     }
 
     /// A manifest by digest: its bytes, verified.
-    async fn manifest(&self, repository: &str, digest: &OciDigest) -> Result<Vec<u8>> {
+    async fn manifest(&self, repository: &Repository, digest: &OciDigest) -> Result<Vec<u8>> {
         let _transfer = acquire_transfer_slot().await?;
-        let path = format!("/v2/{repository}/manifests/{}", digest.as_str());
+        let path = format!("manifest {}", digest.as_str());
         let mut body = Vec::new();
-        let mut stream = self.get(&path, 0).await?.bytes_stream();
+        let mut stream = self
+            .get(repository, "manifests", digest, 0)
+            .await?
+            .bytes_stream();
         while let Some(part) = stream
             .try_next()
             .await
@@ -282,7 +467,7 @@ impl OciRegistry {
     /// gets its name.
     pub(crate) async fn blob(
         &self,
-        repository: &str,
+        repository: &Repository,
         descriptor: &OciDescriptorV1,
         store: &BlobStore,
     ) -> Result<PathBuf> {
@@ -307,8 +492,8 @@ impl OciRegistry {
             }
             Err(_) => 0,
         };
-        let path = format!("/v2/{repository}/blobs/{}", digest.as_str());
-        let response = self.get(&path, have).await?;
+        let path = format!("blob {}", digest.as_str());
+        let response = self.get(repository, "blobs", digest, have).await?;
         // A server that ignores the range sends the whole blob again.
         if have > 0 && response.status() != StatusCode::PARTIAL_CONTENT {
             have = 0;
@@ -371,7 +556,7 @@ impl OciRegistry {
         image: &OciDigest,
         store: &BlobStore,
     ) -> Result<PulledMachine> {
-        let repository = format!("machines/{}", image.hex());
+        let repository = Repository::Machine(image.clone());
         let bytes = match stored_verified(store, image).await {
             Some(bytes) => bytes,
             None => self.manifest(&repository, image).await?,
@@ -438,7 +623,7 @@ impl OciRegistry {
         wanted.extend(of(DISK_CHUNK_MEDIA_TYPE));
         wanted.sort_by(|left, right| left.digest.cmp(&right.digest));
         wanted.dedup_by(|left, right| left.digest == right.digest);
-        let repository = repository.as_str();
+        let repository = &repository;
         let wanted = wanted.into_iter().cloned().collect::<Vec<_>>();
         futures_util::stream::iter(wanted)
             .map(|layer| async move { self.blob(repository, &layer, store).await })
@@ -458,7 +643,7 @@ impl OciRegistry {
     pub(crate) async fn pull_kino(&self, kino: &OciDigest, store: &BlobStore) -> Result<PathBuf> {
         let bytes = match stored_verified(store, kino).await {
             Some(bytes) => bytes,
-            None => self.manifest("kino", kino).await?,
+            None => self.manifest(&Repository::Worker("kino"), kino).await?,
         };
         let manifest: OciManifestV1 =
             serde_json::from_slice(&bytes).context("unsupported_artifact: not a Kino manifest")?;
@@ -475,7 +660,7 @@ impl OciRegistry {
         );
         // Kept so eviction and the scrub can tell which blob the pin names.
         self.store_bytes(store, kino, &bytes).await?;
-        self.blob("kino", binary, store).await
+        self.blob(&Repository::Worker("kino"), binary, store).await
     }
 
     /// The bytes of a pinned Kino binary, pulled if needed and hashed again
@@ -509,7 +694,9 @@ impl OciRegistry {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("drop a corrupt Kino binary"),
         }
-        let path = self.blob("kino", binary, store).await?;
+        let path = self
+            .blob(&Repository::Worker("kino"), binary, store)
+            .await?;
         let bytes = tokio::fs::read(&path)
             .await
             .context("read the Kino binary")?;
@@ -533,9 +720,12 @@ impl OciRegistry {
 
     async fn fetch_spec(&self, spec: &OciDigest) -> Result<Vec<u8>> {
         let _transfer = acquire_transfer_slot().await?;
-        let path = format!("/v2/specs/blobs/{}", spec.as_str());
+        let path = format!("spec {}", spec.as_str());
         let mut body = Vec::new();
-        let mut stream = self.get(&path, 0).await?.bytes_stream();
+        let mut stream = self
+            .get(&Repository::Worker("specs"), "blobs", spec, 0)
+            .await?
+            .bytes_stream();
         while let Some(part) = stream
             .try_next()
             .await

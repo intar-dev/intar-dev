@@ -16,6 +16,7 @@ import {
 } from "@/control-plane/scenario-source-do";
 import { handleImageRegistryRequest } from "@/control-plane/image-registry";
 import { handleOciRequest } from "@/control-plane/image-registry/oci";
+import { HELIOPOLIS_TOKEN_PATH, handleHeliopolisToken } from "@/control-plane/image-registry/heliopolis-token";
 import {
   GITHUB_WEBHOOK_PATH,
   handleGitHubWebhook,
@@ -73,6 +74,10 @@ export default {
       url.pathname === "/api/agent/connect"
     ) {
       return respond(await traceOperation("agent.connect", () => handleAgentConnect(request, env)));
+    }
+
+    if (url.pathname === HELIOPOLIS_TOKEN_PATH) {
+      return respond(await traceOperation("registry.heliopolis_token", () => handleHeliopolisToken(request, env)));
     }
 
     const ociResponse = await traceOperation("registry.oci", () => handleOciRequest(request, env));

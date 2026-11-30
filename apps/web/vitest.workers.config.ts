@@ -52,6 +52,7 @@ export default defineConfig({
         d1Databases: ["DB"],
         ratelimits: {
           REGISTRY_PIPELINE_RATE_LIMITER: { namespace_id: "88427093", simple: { limit: 2000, period: 10 } },
+          HELIOPOLIS_TOKEN_RATE_LIMITER: { namespace_id: "88427094", simple: { limit: 600, period: 60 } },
         },
         durableObjects: {
           HOST_RUNTIME: {

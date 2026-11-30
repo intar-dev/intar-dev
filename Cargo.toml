@@ -3,6 +3,7 @@ members = [
     "apps/jumper",
     "crates/cloud-hypervisor-client",
     "crates/dhd",
+    "crates/heliopolis",
     "crates/intar-agent",
     "crates/intar-builder",
     "crates/intar-contracts",

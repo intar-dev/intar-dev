@@ -96,6 +96,7 @@ lanes: {
 			"apps/web/wrangler.jsonc",
 			"apps/web/wrangler.local.jsonc",
 			"deploy/stargate/**",
+			"deploy/heliopolis/**",
 			"docs/public/_headers",
 			"docs/wrangler.jsonc",
 			// The Rust audit must still run for a Rust source change: it is the

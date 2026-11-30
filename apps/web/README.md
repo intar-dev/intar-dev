@@ -110,6 +110,8 @@ Non-secret values and the Cloudflare resource bindings are declared in
 - `GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_WEBHOOK_SECRET`, the GitHub App
   that reads scenario repositories
 - `REGISTRY_PUBLISH_TOKEN`
+- `HELIOPOLIS_TOKEN_KEY`, the Ed25519 private key (PKCS#8 PEM) that signs
+  Heliopolis tokens; `/heliopolis/token` answers 404 while it is unset
 - `SCENARIO_RUN_KEY_ENCRYPTION_SECRET`
 - `STARGATE_ADMIN_AUTH_SECRET`
 - `STARGATE_ADMIN_BASE_URL`, only when the configured VPC service binding is

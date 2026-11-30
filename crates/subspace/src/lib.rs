@@ -10,7 +10,8 @@
 
 pub mod contract;
 
-use std::time::{Duration, SystemTime};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::contract::{
     LocalCatalogV1, LocalLectureAnswerV1, LocalRunAnswerV1, LocalRunHistoryV1,
@@ -279,6 +280,54 @@ pub struct Subspace {
     http: reqwest::Client,
     base: Url,
     tokens: Mutex<Tokens>,
+    /// Per machine image: whether Heliopolis serves it, under which token.
+    heliopolis: Mutex<HashMap<String, Grant>>,
+}
+
+/// A Heliopolis token is renewed this long before its end.
+const HELIOPOLIS_TOKEN_MARGIN: Duration = Duration::from_secs(60);
+/// How long a 404 from `/heliopolis/token` (Heliopolis is off) is kept.
+const HELIOPOLIS_OFF_FOR: Duration = Duration::from_secs(60);
+
+/// What `/heliopolis/token` answered for one machine image, kept until `until`.
+#[derive(Clone)]
+struct Grant {
+    /// None while Heliopolis is off.
+    registry: Option<Url>,
+    token: String,
+    /// Heliopolis holds the image's manifest, so its blobs too.
+    holds: bool,
+    until: Instant,
+}
+
+/// The registry `/heliopolis/token` names: https, or http on loopback for a
+/// local run. Only Heliopolis tokens are ever sent there.
+fn heliopolis_registry(text: &str) -> Result<Url, Error> {
+    let url = Url::parse(text)?;
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
+        Ok(url)
+    } else {
+        Err(refused(
+            502,
+            format!("intar named a registry that is not https: {text}"),
+        ))
+    }
+}
+
+fn refused(status: u16, message: String) -> Error {
+    Error::Refused {
+        status,
+        code: "registry".to_owned(),
+        message,
+        run: None,
+    }
 }
 
 impl Subspace {
@@ -287,6 +336,7 @@ impl Subspace {
             http,
             base,
             tokens: Mutex::new(tokens),
+            heliopolis: Mutex::new(HashMap::new()),
         }
     }
 
@@ -522,6 +572,150 @@ impl Subspace {
             code: "registry".to_owned(),
             message: format!("intar's registry answered {status} for {path}"),
             run: None,
+        })
+    }
+
+    /// A manifest or blob (`kind`: `manifests` or `blobs`) of machine image
+    /// `image`: from Heliopolis when intar names it and it holds the image,
+    /// else from intar's `/v2/machines/<hex>`, which serves the images pushed
+    /// before the copy. Heliopolis grants an image's blobs only through a
+    /// manifest it holds, so an image comes whole from one or the other.
+    pub async fn machine(
+        &self,
+        image: &str,
+        kind: &str,
+        digest: &str,
+    ) -> Result<reqwest::Response, Error> {
+        let path = format!("/v2/machines/{kind}/{digest}");
+        let mut failed: Option<String> = None;
+        for _ in 0..2 {
+            let Some((registry, token)) = self.heliopolis(image, failed.as_deref()).await? else {
+                let hex = image.strip_prefix("sha256:").unwrap_or(image);
+                return self
+                    .registry(&format!("/v2/machines/{hex}/{kind}/{digest}"))
+                    .await;
+            };
+            let response = self
+                .http
+                .get(registry.join(&path)?)
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            match response.status() {
+                status if status.is_success() => return Ok(response),
+                StatusCode::UNAUTHORIZED => failed = Some(token),
+                status => {
+                    return Err(refused(
+                        status.as_u16(),
+                        format!("intar's registry answered {status} for {path}"),
+                    ));
+                }
+            }
+        }
+        Err(refused(
+            401,
+            format!("intar's registry refused a fresh token for {path}"),
+        ))
+    }
+
+    /// Heliopolis's registry and a pull token of `image`, or None to read it
+    /// from intar's `/v2`. Kept until shortly before the token ends; `failed`
+    /// renews it, unless another fetch did already.
+    async fn heliopolis(
+        &self,
+        image: &str,
+        failed: Option<&str>,
+    ) -> Result<Option<(Url, String)>, Error> {
+        let mut grants = self.heliopolis.lock().await;
+        let now = Instant::now();
+        grants.retain(|_, grant| now < grant.until);
+        let kept = grants
+            .get(image)
+            .filter(|grant| failed.is_none_or(|failed| failed != grant.token))
+            .cloned();
+        let grant = match kept {
+            Some(grant) => grant,
+            None => {
+                let grant = self.heliopolis_grant(image).await?;
+                grants.insert(image.to_owned(), grant.clone());
+                grant
+            }
+        };
+        Ok(grant
+            .registry
+            .filter(|_| grant.holds)
+            .map(|registry| (registry, grant.token)))
+    }
+
+    /// Asks `/heliopolis/token` for a pull token of `image`, and Heliopolis
+    /// whether it holds the manifest. Only a 404 means Heliopolis is off:
+    /// anything else may pass on a retry, and an image pushed to Heliopolis
+    /// is not on intar's `/v2`.
+    async fn heliopolis_grant(&self, image: &str) -> Result<Grant, Error> {
+        #[derive(Deserialize)]
+        struct Granted {
+            token: String,
+            expires_in: u64,
+            registry: String,
+        }
+        let mut path = Url::parse("http://query/heliopolis/token")?;
+        path.query_pairs_mut()
+            .append_pair("scope", "repository:machines:pull")
+            .append_pair("digest", image);
+        let response = self
+            .send::<()>(
+                Method::GET,
+                &format!("/heliopolis/token?{}", path.query().unwrap_or_default()),
+                None,
+                None,
+            )
+            .await?;
+        let granted: Granted = match response.status() {
+            StatusCode::NOT_FOUND => {
+                return Ok(Grant {
+                    registry: None,
+                    token: String::new(),
+                    holds: false,
+                    until: Instant::now() + HELIOPOLIS_OFF_FOR,
+                });
+            }
+            status if status.is_success() => response.json().await?,
+            status => {
+                return Err(refused(
+                    status.as_u16(),
+                    format!("intar answered {status} for a registry token"),
+                ));
+            }
+        };
+        let registry = heliopolis_registry(&granted.registry)?;
+        let path = format!("/v2/machines/manifests/{image}");
+        let head = self
+            .http
+            .head(registry.join(&path)?)
+            .bearer_auth(&granted.token)
+            .send()
+            .await?;
+        let holds = match head.status() {
+            status if status.is_success() => true,
+            StatusCode::NOT_FOUND => false,
+            status => {
+                return Err(refused(
+                    status.as_u16(),
+                    format!("intar's registry answered {status} for {path}"),
+                ));
+            }
+        };
+        Ok(Grant {
+            registry: Some(registry),
+            token: granted.token,
+            holds,
+            // Half its life when it is that short: it ends with the sign-in.
+            until: Instant::now() + {
+                let lifetime = Duration::from_secs(granted.expires_in);
+                lifetime
+                    .saturating_sub(HELIOPOLIS_TOKEN_MARGIN)
+                    .max(lifetime / 2)
+            },
         })
     }
 

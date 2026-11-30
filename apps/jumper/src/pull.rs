@@ -73,19 +73,15 @@ fn disk(error: std::io::Error) -> String {
     format!("A downloaded file could not be written to this computer: {error}")
 }
 
-/// The body of `path`, at most `max` bytes, which must hash to `hex`.
+/// The body `response` answers, at most `max` bytes, which must hash to `hex`.
 async fn fetch(
-    channel: &Subspace,
-    path: &str,
+    response: impl std::future::Future<Output = Result<reqwest::Response, subspace::Error>>,
     hex: &str,
     max: u64,
     progress: Option<&Progress<'_>>,
 ) -> Result<Vec<u8>, String> {
     let failed = |error: &dyn std::fmt::Display| format!("The download failed: {error}");
-    let mut response = channel
-        .registry(path)
-        .await
-        .map_err(|error| failed(&error))?;
+    let mut response = response.await.map_err(|error| failed(&error))?;
     let mut body = Vec::new();
     while let Some(part) = response.chunk().await.map_err(|error| failed(&error))? {
         body.extend_from_slice(&part);
@@ -167,8 +163,7 @@ pub async fn pull(
     let spec_path = at("specs", &spec)?;
     if !spec_path.is_file() {
         let bytes = fetch(
-            channel,
-            &blob("specs", &spec),
+            channel.registry(&blob("specs", &spec)),
             spec.hex(),
             MAX_MANIFEST_BYTES,
             None,
@@ -180,7 +175,13 @@ pub async fn pull(
     let kino_path = at("kino", &kino)?;
     if !kino_path.is_file() {
         let path = format!("/v2/kino/manifests/{}", kino.as_str());
-        let manifest = fetch(channel, &path, kino.hex(), MAX_MANIFEST_BYTES, None).await?;
+        let manifest = fetch(
+            channel.registry(&path),
+            kino.hex(),
+            MAX_MANIFEST_BYTES,
+            None,
+        )
+        .await?;
         let manifest: OciManifestV1 =
             serde_json::from_slice(&manifest).map_err(|_| unreadable("a guest program"))?;
         let [binary] = manifest.layers.as_slice() else {
@@ -190,8 +191,7 @@ pub async fn pull(
             return Err(unreadable("a guest program"));
         }
         let bytes = fetch(
-            channel,
-            &blob("kino", &binary.digest),
+            channel.registry(&blob("kino", &binary.digest)),
             binary.digest.hex(),
             MAX_KINO_BYTES,
             None,
@@ -215,9 +215,17 @@ async fn pull_image(
     tell: &dyn Fn(u64, u64),
 ) -> Result<(), String> {
     let bad = || unreadable("a machine image");
-    let repository = format!("machines/{}", image.hex());
-    let path = format!("/v2/{repository}/manifests/{}", image.as_str());
-    let manifest = fetch(channel, &path, image.hex(), MAX_MANIFEST_BYTES, None).await?;
+    let get = |kind: &'static str, digest: &OciDigest| {
+        let digest = digest.as_str().to_owned();
+        async move { channel.machine(image.as_str(), kind, &digest).await }
+    };
+    let manifest = fetch(
+        get("manifests", image),
+        image.hex(),
+        MAX_MANIFEST_BYTES,
+        None,
+    )
+    .await?;
     let manifest: OciManifestV1 = serde_json::from_slice(&manifest).map_err(|_| bad())?;
     if manifest.artifact_type != MACHINE_ARTIFACT_TYPE
         || manifest.config.media_type != MACHINE_CONFIG_MEDIA_TYPE
@@ -226,8 +234,7 @@ async fn pull_image(
         return Err(bad());
     }
     let config = fetch(
-        channel,
-        &blob(&repository, &manifest.config.digest),
+        get("blobs", &manifest.config.digest),
         manifest.config.digest.hex(),
         MAX_MANIFEST_BYTES,
         None,
@@ -321,8 +328,7 @@ async fn pull_image(
     std::fs::create_dir_all(&part).map_err(disk)?;
     for (name, layer) in &boot_layers {
         let bytes = fetch(
-            channel,
-            &blob(&repository, &layer.digest),
+            get("blobs", &layer.digest),
             layer.digest.hex(),
             MAX_BOOT_LAYER_BYTES,
             Some(&progress),
@@ -347,15 +353,14 @@ async fn pull_image(
         .map_err(disk)?;
     // Chunks the config leaves out are holes of zeroes.
     root.set_len(size).map_err(disk)?;
-    let (repository, manifest, first, progress) = (&repository, &manifest, &first, &progress);
+    let (get, manifest, first, progress) = (&get, &manifest, &first, &progress);
     let mut chunks = futures_util::stream::iter(config.disk.chunks.iter().map(
         |(index, layer, raw)| async move {
             let (fetched_for, _) = first[layer];
             let bytes = if fetched_for == *index {
                 let descriptor = &manifest.layers[*layer as usize];
                 let packed = fetch(
-                    channel,
-                    &blob(repository, &descriptor.digest),
+                    get("blobs", &descriptor.digest),
                     descriptor.digest.hex(),
                     MAX_CHUNK_BLOB_BYTES,
                     Some(progress),

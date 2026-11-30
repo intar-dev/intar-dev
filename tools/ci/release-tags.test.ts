@@ -29,9 +29,10 @@ function git(cwd: string, ...args: string[]) {
   return result.stdout.trim();
 }
 
-// Product a, tagged a/v1.0.0 on the first commit, with a commit on top.
-// `releases` is each tag's release state: "draft" or "published".
-function fixture(releases: Record<string, string>) {
+// Product a, tagged a/v1.0.0 on the first commit unless `tagged` is false,
+// with a commit on top. `releases` is each tag's release state: "draft" or
+// "published".
+function fixture(releases: Record<string, string>, tagged = true) {
   const root = mkdtempSync(join(tmpdir(), "intar-release-tags-"));
   roots.push(root);
   const repo = join(root, "repo");
@@ -54,7 +55,7 @@ function fixture(releases: Record<string, string>) {
   writeFileSync(join(repo, "crates/a/Cargo.toml"), '[package]\nname = "a"\nversion = "1.0.0"\n');
   git(repo, "add", "-A");
   git(repo, "commit", "-q", "-m", "feat(a): first");
-  git(repo, "tag", "-a", "a/v1.0.0", "-m", "a v1.0.0");
+  if (tagged) git(repo, "tag", "-a", "a/v1.0.0", "-m", "a v1.0.0");
   writeFileSync(join(repo, "crates/a/lib.rs"), "\n");
   git(repo, "add", "-A");
   git(repo, "commit", "-q", "-m", "fix(a): second");
@@ -79,17 +80,17 @@ case "$1 $2" in
   *) ;;
 esac`);
   script("git-cliff", `echo "git-cliff $*" >> "${root}/calls.log"
-case "$*" in *--bumped-version*) echo "\${CLIFF_NEXT}" ;; *) echo "### Fixes" ;; esac`);
+case "$*" in *--bumped-version*) echo "\${CLIFF_NEXT}" ;; *--context*) echo "\${CLIFF_CONTEXT:-[]}" ;; *) echo "### Fixes" ;; esac`);
   return { root, repo, bin, head: git(repo, "rev-parse", "HEAD") };
 }
 
-function plan(fixtureRoot: ReturnType<typeof fixture>, next: string) {
+function plan(fixtureRoot: ReturnType<typeof fixture>, next: string, context = "[]") {
   const output = join(fixtureRoot.root, "output");
   writeFileSync(output, "");
   const ran = spawnSync("bash", [join(tools, "plan-release.sh")], {
     cwd: fixtureRoot.repo,
     encoding: "utf8",
-    env: { ...env, PATH: `${fixtureRoot.bin}:${env.PATH}`, GITHUB_SHA: fixtureRoot.head, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: "o/r", CLIFF_NEXT: next },
+    env: { ...env, PATH: `${fixtureRoot.bin}:${env.PATH}`, GITHUB_SHA: fixtureRoot.head, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: "o/r", CLIFF_NEXT: next, CLIFF_CONTEXT: context },
   });
   if (ran.status !== 0) throw new Error(ran.stderr);
   return {
@@ -144,4 +145,20 @@ test("publish tags a new version only above the product's latest tag", () => {
   const behind = publish(f, "a/v1.1.0", before);
   expect(behind.status).not.toBe(0);
   expect(behind.stderr).toContain("a/v1.0.5 is not an ancestor");
+});
+
+test("a product without a tag plans its first release as 0.1.0 once a commit is releasable", () => {
+  const f = fixture({}, false);
+  expect(plan(f, "", "[]").matrix).toEqual([]);
+  const { matrix, calls } = plan(f, "", '[{"commits":[{"id":"x"}]}]');
+  expect(matrix).toEqual([expect.objectContaining({ tag: "a/v0.1.0", version: "0.1.0", ref: f.head, create_tag: true })]);
+  expect(calls).toContain(`gh release create a/v0.1.0 --draft --target ${f.head}`);
+  expect(calls).toContain("--tag a/v0.1.0");
+  expect(calls).not.toContain("--bumped-version");
+});
+
+test("publish tags a product's first version, with no tag before it", () => {
+  const f = fixture({ "a/v0.1.0": "draft" }, false);
+  publish(f, "a/v0.1.0", f.head);
+  expect(git(f.repo, "tag", "--list", "a/v0.1.0")).toBe("a/v0.1.0");
 });

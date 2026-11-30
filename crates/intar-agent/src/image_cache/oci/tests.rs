@@ -115,12 +115,11 @@ async fn object(
 }
 
 async fn serve() -> (Arc<Registry>, OciRegistry, tempfile::TempDir, BlobStore) {
-    crate::tls_provider::ensure_ring_provider().expect("TLS provider");
-    let registry = Arc::new(Registry::default());
-    let app = axum::Router::new()
-        .route("/v2/token", axum::routing::get(token))
-        .route("/v2/{*rest}", axum::routing::get(object))
-        .with_state(Arc::clone(&registry));
+    serve_with(axum::Router::new()).await
+}
+
+/// An HTTP server of `app` on loopback; its origin.
+async fn listen(app: axum::Router) -> reqwest::Url {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -132,6 +131,21 @@ async fn serve() -> (Arc<Registry>, OciRegistry, tempfile::TempDir, BlobStore) {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    origin
+}
+
+/// The Worker's registry, with `extra` routes beside it.
+async fn serve_with(
+    extra: axum::Router,
+) -> (Arc<Registry>, OciRegistry, tempfile::TempDir, BlobStore) {
+    crate::tls_provider::ensure_ring_provider().expect("TLS provider");
+    let registry = Arc::new(Registry::default());
+    let app = axum::Router::new()
+        .route("/v2/token", axum::routing::get(token))
+        .route("/v2/{*rest}", axum::routing::get(object))
+        .with_state(Arc::clone(&registry))
+        .merge(extra);
+    let origin = listen(app).await;
     let client = crate::image_cache::registry_http_client().expect("client");
     let jwt: AgentJwt = Box::new(|| Box::pin(async { Ok("agent-jwt".to_owned()) }));
     let temp = tempfile::tempdir().expect("tempdir");
@@ -225,7 +239,9 @@ async fn a_partial_blob_is_continued_and_a_wrong_one_is_dropped() -> Result<()> 
         .join(format!(".{}.part", blob.digest.hex()));
     tokio::fs::write(&part, &content[..300_000]).await?;
 
-    let path = client.blob("machines/x", &blob, &store).await?;
+    let path = client
+        .blob(&Repository::Worker("machines/x"), &blob, &store)
+        .await?;
 
     assert_eq!(tokio::fs::read(&path).await?, content);
     assert_eq!(
@@ -242,7 +258,7 @@ async fn a_partial_blob_is_continued_and_a_wrong_one_is_dropped() -> Result<()> 
         .join(format!(".{}.part", other.digest.hex()));
     tokio::fs::write(&part, vec![2; 400]).await?;
     let error = client
-        .blob("machines/x", &other, &store)
+        .blob(&Repository::Worker("machines/x"), &other, &store)
         .await
         .expect_err("a wrong blob");
     assert!(
@@ -255,7 +271,12 @@ async fn a_partial_blob_is_continued_and_a_wrong_one_is_dropped() -> Result<()> 
     );
     assert!(!part.exists() && !store.path(&other.digest).exists());
     assert_eq!(
-        tokio::fs::read(client.blob("machines/x", &other, &store).await?).await?,
+        tokio::fs::read(
+            client
+                .blob(&Repository::Worker("machines/x"), &other, &store)
+                .await?
+        )
+        .await?,
         vec![1; 1000]
     );
 
@@ -264,7 +285,7 @@ async fn a_partial_blob_is_continued_and_a_wrong_one_is_dropped() -> Result<()> 
     short.size = 10;
     tokio::fs::remove_file(store.path(&other.digest)).await?;
     let error = client
-        .blob("machines/x", &short, &store)
+        .blob(&Repository::Worker("machines/x"), &short, &store)
         .await
         .expect_err("too long");
     assert!(
@@ -288,7 +309,7 @@ async fn a_range_answer_from_another_byte_drops_the_partial_blob() -> Result<()>
     registry.wrong_range.store(true, Ordering::SeqCst);
 
     let error = client
-        .blob("machines/x", &blob, &store)
+        .blob(&Repository::Worker("machines/x"), &blob, &store)
         .await
         .expect_err("a range from another byte");
     assert!(error.to_string().contains("with another range"), "{error}");
@@ -299,7 +320,9 @@ async fn a_range_answer_from_another_byte_drops_the_partial_blob() -> Result<()>
     assert!(!part.exists() && !store.path(&blob.digest).exists());
 
     registry.wrong_range.store(false, Ordering::SeqCst);
-    let path = client.blob("machines/x", &blob, &store).await?;
+    let path = client
+        .blob(&Repository::Worker("machines/x"), &blob, &store)
+        .await?;
     assert_eq!(tokio::fs::read(&path).await?, content);
     Ok(())
 }
@@ -324,11 +347,15 @@ fn only_a_fresh_transfer_that_misses_its_digest_is_definitive() {
 async fn an_ended_token_is_exchanged_once_and_unknown_objects_fail() -> Result<()> {
     let (registry, client, _temp, store) = serve().await;
     let blob = registry.descriptor(DISK_CHUNK_MEDIA_TYPE, b"content");
-    client.blob("machines/x", &blob, &store).await?;
+    client
+        .blob(&Repository::Worker("machines/x"), &blob, &store)
+        .await?;
     // The registry forgets the token, as after a host generation bump.
     registry.token.lock().expect("token").clear();
     let second = registry.descriptor(DISK_CHUNK_MEDIA_TYPE, b"more content");
-    client.blob("machines/x", &second, &store).await?;
+    client
+        .blob(&Repository::Worker("machines/x"), &second, &store)
+        .await?;
     assert_eq!(registry.exchanges.load(Ordering::SeqCst), 2);
 
     let missing = OciDescriptorV1 {
@@ -337,7 +364,7 @@ async fn an_ended_token_is_exchanged_once_and_unknown_objects_fail() -> Result<(
         size: 1,
     };
     let error = client
-        .blob("machines/x", &missing, &store)
+        .blob(&Repository::Worker("machines/x"), &missing, &store)
         .await
         .expect_err("unknown");
     assert!(
@@ -493,4 +520,185 @@ async fn a_stored_kino_or_spec_that_is_not_its_digest_is_fetched_again() -> Resu
     assert_eq!(offline.kino_binary(&kino, &store).await?, b"kino binary");
     assert_eq!(offline.spec(&spec, &store).await?, b"{\"spec\":true}");
     Ok(())
+}
+
+/// A stand-in Heliopolis (a [`Registry`] serving `/v2/machines/<kind>/<digest>`)
+/// and the Worker's `/heliopolis/token` that names it.
+struct Heliopolis {
+    registry: Arc<Registry>,
+    origin: String,
+    /// What the token route answers: 200 issues a token.
+    status: std::sync::atomic::AtomicU16,
+    issued: AtomicUsize,
+}
+
+async fn heliopolis_token(
+    State(heliopolis): State<Arc<Heliopolis>>,
+    headers: HeaderMap,
+) -> Response {
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        != Some("Bearer agent-jwt")
+    {
+        return Status::UNAUTHORIZED.into_response();
+    }
+    let status = heliopolis.status.load(Ordering::SeqCst);
+    if status != 200 {
+        return Status::from_u16(status).expect("status").into_response();
+    }
+    let number = heliopolis.issued.fetch_add(1, Ordering::SeqCst) + 1;
+    let token = format!("heliopolis-token-{number}");
+    heliopolis
+        .registry
+        .token
+        .lock()
+        .expect("token")
+        .clone_from(&token);
+    axum::Json(
+        serde_json::json!({"token": token, "expires_in": 300, "registry": heliopolis.origin}),
+    )
+    .into_response()
+}
+
+async fn serve_heliopolis() -> (
+    Arc<Heliopolis>,
+    Arc<Registry>,
+    OciRegistry,
+    tempfile::TempDir,
+    BlobStore,
+) {
+    let registry = Arc::new(Registry::default());
+    let origin = listen(
+        axum::Router::new()
+            .route("/v2/{*rest}", axum::routing::get(object))
+            .with_state(Arc::clone(&registry)),
+    )
+    .await;
+    let heliopolis = Arc::new(Heliopolis {
+        registry,
+        origin: origin.to_string(),
+        status: std::sync::atomic::AtomicU16::new(200),
+        issued: AtomicUsize::new(0),
+    });
+    let (worker, client, temp, store) = serve_with(
+        axum::Router::new()
+            .route("/heliopolis/token", axum::routing::get(heliopolis_token))
+            .with_state(Arc::clone(&heliopolis)),
+    )
+    .await;
+    (heliopolis, worker, client, temp, store)
+}
+
+#[tokio::test]
+async fn an_image_heliopolis_holds_comes_from_heliopolis() -> Result<()> {
+    let (heliopolis, worker, client, _temp, store) = serve_heliopolis().await;
+    let (image, layers) = machine(&heliopolis.registry);
+
+    let pulled = client.pull_machine(&image, &store).await?;
+
+    assert_eq!(pulled.kernel, layers[0].digest);
+    assert!(worker.requests.lock().expect("requests").is_empty());
+    assert_eq!(
+        worker.exchanges.load(Ordering::SeqCst),
+        0,
+        "no Worker token"
+    );
+    assert_eq!(
+        heliopolis.issued.load(Ordering::SeqCst),
+        1,
+        "one token for the image"
+    );
+    let paths = heliopolis
+        .registry
+        .requests
+        .lock()
+        .expect("requests")
+        .clone();
+    assert!(
+        paths
+            .iter()
+            .all(|(path, _)| path.starts_with("machines/manifests/")
+                || path.starts_with("machines/blobs/")),
+        "{paths:?}"
+    );
+    for layer in &layers {
+        assert!(tokio::fs::try_exists(store.path(&layer.digest)).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_image_heliopolis_lacks_comes_from_the_worker_whole() -> Result<()> {
+    let (heliopolis, worker, client, _temp, store) = serve_heliopolis().await;
+    let (image, layers) = machine(&worker);
+
+    client.pull_machine(&image, &store).await?;
+
+    // Heliopolis is asked for the manifest only; every byte is the Worker's.
+    let asked = heliopolis
+        .registry
+        .requests
+        .lock()
+        .expect("requests")
+        .clone();
+    assert_eq!(
+        asked,
+        vec![(format!("machines/manifests/{}", image.as_str()), None)]
+    );
+    for digest in layers.iter().map(|layer| &layer.digest).chain([&image]) {
+        assert_eq!(worker.requests_for(digest).len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failing_token_route_does_not_fall_back_to_the_worker() -> Result<()> {
+    let (heliopolis, worker, client, _temp, store) = serve_heliopolis().await;
+    heliopolis.status.store(503, Ordering::SeqCst);
+    let (image, _) = machine(&worker);
+
+    let error = client
+        .pull_machine(&image, &store)
+        .await
+        .expect_err("no token");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Heliopolis token request failed"),
+        "{error}"
+    );
+    assert!(worker.requests.lock().expect("requests").is_empty());
+    // A 404 is Heliopolis off: the Worker serves the image.
+    heliopolis.status.store(404, Ordering::SeqCst);
+    client.pull_machine(&image, &store).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ended_heliopolis_token_is_renewed_once_for_concurrent_blobs() -> Result<()> {
+    let (heliopolis, _worker, client, _temp, store) = serve_heliopolis().await;
+    let (image, layers) = machine(&heliopolis.registry);
+    client.pull_machine(&image, &store).await?;
+    for layer in &layers {
+        tokio::fs::remove_file(store.path(&layer.digest)).await?;
+    }
+    // Heliopolis no longer takes the kept token; four blobs ask at once.
+    heliopolis.registry.token.lock().expect("token").clear();
+
+    client.pull_machine(&image, &store).await?;
+
+    assert_eq!(heliopolis.issued.load(Ordering::SeqCst), 2, "one renewal");
+    Ok(())
+}
+
+#[test]
+fn the_heliopolis_registry_is_https_or_loopback() {
+    assert!(heliopolis_registry("https://heliopolis.intar.dev").is_ok());
+    assert!(heliopolis_registry("http://127.0.0.1:5000").is_ok());
+    assert!(heliopolis_registry("http://[::1]:5000").is_ok());
+    assert!(heliopolis_registry("http://localhost:5000").is_ok());
+    assert!(heliopolis_registry("http://heliopolis.intar.dev").is_err());
+    assert!(heliopolis_registry("ftp://heliopolis.intar.dev").is_err());
 }

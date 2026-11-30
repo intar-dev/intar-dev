@@ -21,6 +21,7 @@ function report(overrides: Partial<OciSweepReport> = {}): OciSweepReport {
     youngObjects: 0,
     unrootedManifests: 0,
     unrootedManifestSample: [],
+    heliopolisRoots: null,
     removedManifests: 0,
     candidateObjects: 0,
     candidateBytes: 0,

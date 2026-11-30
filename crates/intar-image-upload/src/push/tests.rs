@@ -34,7 +34,30 @@ struct FakeRegistry {
 }
 
 impl FakeRegistry {
+    /// Heliopolis is off: `/heliopolis/token` answers 404.
     fn start(answer: impl Fn(&Request, usize) -> (u16, String) + Send + Sync + 'static) -> Self {
+        Self::start_naming(None, answer)
+    }
+
+    /// Names `heliopolis` after answering `/heliopolis/token` with 404 `off` times.
+    fn start_switching(heliopolis: String, off: usize) -> Self {
+        Self::start_naming_after(Some(heliopolis), off, missing)
+    }
+
+    /// With `heliopolis`, `/heliopolis/token` names it and issues
+    /// `heliopolis-<n>`, n counting from 1.
+    fn start_naming(
+        heliopolis: Option<String>,
+        answer: impl Fn(&Request, usize) -> (u16, String) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_naming_after(heliopolis, 0, answer)
+    }
+
+    fn start_naming_after(
+        heliopolis: Option<String>,
+        off: usize,
+        answer: impl Fn(&Request, usize) -> (u16, String) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::<Request>::new()));
@@ -45,6 +68,7 @@ impl FakeRegistry {
                 let Ok(mut stream) = stream else { return };
                 let recorded = Arc::clone(&recorded);
                 let answer = Arc::clone(&answer);
+                let heliopolis = heliopolis.clone();
                 std::thread::spawn(move || {
                     let Some(request) = read_request(&mut stream) else {
                         return;
@@ -58,7 +82,18 @@ impl FakeRegistry {
                         all.push(request.clone());
                         seen
                     };
-                    let (status, body) = if request.path.contains("/upload-sessions") {
+                    let (status, body) = if request.path.starts_with("/heliopolis/token") {
+                        match &heliopolis {
+                            Some(_) if seen < off => (404, "{}".to_owned()),
+                            None => (404, "{}".to_owned()),
+                            Some(registry) => (
+                                200,
+                                serde_json::json!({"token": format!("heliopolis-{}", seen + 1),
+                                    "expires_in": 300, "registry": registry})
+                                .to_string(),
+                            ),
+                        }
+                    } else if request.path.contains("/upload-sessions") {
                         (
                             200,
                             r#"{"session_id":"s-1","heartbeat_interval_ms":60000,"protocol":{"version":1}}"#
@@ -88,7 +123,10 @@ impl FakeRegistry {
             .lock()
             .unwrap()
             .iter()
-            .filter(|request| !request.path.contains("/upload-sessions"))
+            .filter(|request| {
+                !request.path.contains("/upload-sessions")
+                    && !request.path.starts_with("/heliopolis/token")
+            })
             .cloned()
             .collect()
     }
@@ -344,6 +382,32 @@ fn a_paused_registry_is_waited_out_with_a_fresh_session() {
             .iter()
             .any(|call| call.path.contains("/builds/build-1/result"))
     );
+}
+
+#[test]
+fn an_unavailable_heliopolis_is_waited_out_with_a_fresh_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, _) = image(dir.path());
+    let registry = FakeRegistry::start(move |request, seen| match request.method.as_str() {
+        "PUT" if request.path.contains("/manifests/") && seen == 0 => (
+            409,
+            r#"{"error":"Heliopolis is unavailable; try again","code":"heliopolis_unavailable"}"#
+                .to_owned(),
+        ),
+        "HEAD" => (404, String::new()),
+        _ => (201, "{}".to_owned()),
+    });
+    registry
+        .pusher()
+        .push_build(dir.path(), &manifest, "build-1", 1, Architecture::Amd64)
+        .unwrap();
+
+    let manifests = registry
+        .calls()
+        .iter()
+        .filter(|call| call.method == "PUT" && call.path.contains("/manifests/"))
+        .count();
+    assert_eq!(manifests, 2);
 }
 
 #[test]
@@ -820,4 +884,185 @@ fn a_cluster_is_pushed_in_one_session_and_recorded_as_one_set() {
         .filter(|request| request.method == "POST" && request.path.ends_with("/upload-sessions"))
         .count();
     assert_eq!(opened, 1);
+}
+
+/// intar naming a Heliopolis that `answer` plays.
+fn with_heliopolis(
+    answer: impl Fn(&Request, usize) -> (u16, String) + Send + Sync + 'static,
+) -> (FakeRegistry, FakeRegistry) {
+    let heliopolis = FakeRegistry::start(answer);
+    let intar = FakeRegistry::start_naming(Some(heliopolis.url.clone()), missing);
+    (intar, heliopolis)
+}
+
+fn token_requests(intar: &FakeRegistry) -> usize {
+    intar
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.path.starts_with("/heliopolis/token"))
+        .count()
+}
+
+#[test]
+fn blobs_go_to_heliopolis_and_the_manifest_to_intar() {
+    let (intar, heliopolis) = with_heliopolis(missing);
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, blobs) = image(dir.path());
+    intar
+        .pusher()
+        .push_build(dir.path(), &manifest, "build-1", 1, Architecture::Amd64)
+        .unwrap();
+
+    let calls = heliopolis.calls();
+    for (digest, bytes) in &blobs {
+        assert!(calls.iter().any(|call| call.method == "HEAD"
+            && call.path == format!("/v2/machines/blobs/{}", digest.as_str())));
+        let upload = calls
+            .iter()
+            .find(|call| {
+                call.method == "POST"
+                    && call.path
+                        == format!("/v2/machines/blobs/uploads/?digest={}", digest.as_str())
+            })
+            .unwrap();
+        assert_eq!(&upload.body, bytes);
+    }
+    for call in &calls {
+        // Only the Heliopolis token goes there, and no intar session.
+        assert_eq!(call.headers["authorization"], "Bearer heliopolis-1");
+        assert!(!call.headers.contains_key("x-intar-registry-session"));
+    }
+    let intar_calls = intar.calls();
+    assert!(
+        !intar_calls.iter().any(|call| call.path.contains("/blobs/")),
+        "{intar_calls:?}"
+    );
+    assert!(intar_calls.iter().any(|call| call.method == "PUT"
+        && call.path == format!("/registry/v1/manifests/{}", manifest.as_str())));
+    assert_eq!(token_requests(&intar), 1);
+    assert_eq!(
+        intar
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.path.starts_with("/heliopolis/token"))
+            .unwrap()
+            .path,
+        "/heliopolis/token?scope=repository%3Amachines%3Apush"
+    );
+}
+
+#[test]
+fn a_refused_heliopolis_token_is_renewed_once() {
+    // Heliopolis takes only the second token.
+    let (intar, heliopolis) = with_heliopolis(|request, _| {
+        if request.headers["authorization"] != "Bearer heliopolis-2" {
+            return (401, String::new());
+        }
+        missing(request, 0)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, _) = image(dir.path());
+    intar
+        .pusher()
+        .push_build(dir.path(), &manifest, "build-1", 1, Architecture::Amd64)
+        .unwrap();
+
+    assert_eq!(token_requests(&intar), 2, "concurrent refusals renew once");
+    assert!(heliopolis.calls().iter().any(
+        |call| call.method == "POST" && call.headers["authorization"] == "Bearer heliopolis-2"
+    ));
+}
+
+#[test]
+fn a_spent_budget_fails_the_push_without_a_retry() {
+    let (intar, heliopolis) = with_heliopolis(|request, _| match request.method.as_str() {
+        "HEAD" => (404, String::new()),
+        _ => (403, r#"{"errors":[{"code":"DENIED"}]}"#.to_owned()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, blobs) = image(dir.path());
+    let error = intar
+        .pusher()
+        .push_build(dir.path(), &manifest, "build-1", 1, Architecture::Amd64)
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::HttpStatus { status, .. } if status == 403),
+        "{error:?}"
+    );
+    let uploads = heliopolis
+        .calls()
+        .iter()
+        .filter(|call| call.method == "POST")
+        .count();
+    assert!(uploads <= blobs.len(), "no blob is sent twice: {uploads}");
+    assert!(
+        !intar
+            .calls()
+            .iter()
+            .any(|call| call.path.contains("/manifests/"))
+    );
+}
+
+#[test]
+fn heliopolis_is_https_or_loopback() {
+    assert!(super::heliopolis_registry("https://oci.intar.services").is_ok());
+    assert!(super::heliopolis_registry("http://127.0.0.1:5000").is_ok());
+    assert!(super::heliopolis_registry("http://oci.intar.services").is_err());
+}
+
+#[test]
+fn an_off_answer_is_asked_again_so_a_push_follows_heliopolis_switching_on() {
+    let heliopolis = FakeRegistry::start(missing);
+    let intar = FakeRegistry::start_switching(heliopolis.url.clone(), 1);
+    let pusher = intar.pusher();
+
+    assert!(pusher.heliopolis(None).unwrap().is_none(), "off at first");
+    let (registry, token) = pusher.heliopolis(None).unwrap().expect("on now");
+    assert_eq!(registry.as_str(), format!("{}/", heliopolis.url));
+    assert_eq!(token, "heliopolis-2");
+}
+
+#[test]
+fn a_gone_blob_route_sends_the_blobs_to_heliopolis_that_switched_on_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, blobs) = image(dir.path());
+    let heliopolis = FakeRegistry::start(missing);
+    // Off for the first ask; intar's blob route is gone by then.
+    let intar =
+        FakeRegistry::start_naming_after(Some(heliopolis.url.clone()), 1, |request, seen| {
+            if request.path.contains("/blobs/") {
+                (410, r#"{"code":"heliopolis"}"#.to_owned())
+            } else {
+                missing(request, seen)
+            }
+        });
+
+    intar
+        .pusher()
+        .push_build(dir.path(), &manifest, "b-1", 1, Architecture::Amd64)
+        .unwrap();
+
+    let uploads = heliopolis
+        .calls()
+        .iter()
+        .filter(|call| call.method == "POST")
+        .count();
+    assert_eq!(uploads, blobs.len(), "every blob went to Heliopolis");
+    assert!(
+        intar
+            .calls()
+            .iter()
+            .any(|call| call.path.contains("/manifests/"))
+    );
+}
+
+#[test]
+fn a_short_token_is_kept_for_half_its_life() {
+    assert_eq!(super::kept_for(300), Duration::from_secs(240));
+    assert_eq!(super::kept_for(40), Duration::from_secs(20));
 }

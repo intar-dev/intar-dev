@@ -15,6 +15,11 @@ import { resetD1Database } from "@/test/d1-migrations";
 import { handleOciRequest, parseRange } from "./oci";
 import { blob, machineConfig, manifestOf, type PushedBlob } from "./oci-test-fixtures";
 import { KINO_CONFIG_MEDIA_TYPE } from "./push";
+import { handleHeliopolisToken, sign } from "./heliopolis-token";
+import { hashStoredOAuthToken } from "@/lib/auth";
+import { DESKTOP_OAUTH_CLIENT_ID } from "@/lib/desktop-channel";
+import desktopClientSeed from "../../../seeds/desktop-oauth-client.sql?raw";
+import { providePipelineSessionLookup } from "@/lib/image-registry-admission";
 
 const ORIGIN = "https://intar.test";
 const SCENARIO = "org-a/private-assigned";
@@ -22,6 +27,7 @@ let limited = false;
 const testEnv = () => ({
   ...env,
   REGISTRY_TOKEN_RATE_LIMITER: { limit: async () => ({ success: !limited }) },
+  HELIOPOLIS_TOKEN_RATE_LIMITER: { limit: async () => ({ success: !limited }) },
 }) as Cloudflare.Env;
 
 interface Stored { manifest: string; blobs: PushedBlob[] }
@@ -357,6 +363,146 @@ describe("/v2 pull API", () => {
     expect(fenced?.status).toBe(503);
     expect(fenced?.headers.get("content-type")).toContain("application/json");
     expect(fenced?.headers.get("retry-after")).toBe("60");
+  });
+});
+
+describe("/heliopolis/token", () => {
+  let personalJwt: string;
+  let builderJwt: string;
+  let learner: Stored;
+  let other: Stored;
+  let learnSpec: PushedBlob;
+  let publicKey: CryptoKey;
+  let heliopolisEnv: Cloudflare.Env;
+
+  beforeEach(async () => {
+    limited = false;
+    await resetD1Database();
+    const db = drizzle(env.DB);
+    await db.insert(user).values({ id: "runner-owner", name: "runner-owner", email: "runner-owner@example.test" });
+    await ensureFixtureMember({ d1: env.DB, userId: "runner-owner" });
+    await db.insert(organization).values({ id: "org-a", name: "A", slug: "a", createdAt: new Date() });
+    await db.insert(member).values({ id: "membership", organizationId: "org-a", userId: "runner-owner", role: "member", createdAt: new Date() });
+    personalJwt = await seedHost("personal", "personal");
+    builderJwt = await seedHost("builder", "platform", "builder");
+    learner = await machine("learner");
+    other = await machine("other");
+    learnSpec = await spec("learn");
+    await seedRun();
+    await desire("personal", "personal", { vms: [desiredVm(learner.manifest, learnSpec.digest)] });
+    const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
+    publicKey = pair.publicKey;
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey) as ArrayBuffer);
+    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----\n`;
+    heliopolisEnv = { ...testEnv(), HELIOPOLIS_URL: "https://heliopolis.test/", HELIOPOLIS_TOKEN_KEY: pem, REGISTRY_PUBLISH_TOKEN: "publish-secret" } as Cloudflare.Env;
+    providePipelineSessionLookup(async (_env, token) => (token === "ips_session" ? "session-1" : null));
+  });
+
+  /** The pipeline session `ips_session` names, ending at `expiresAt`. */
+  async function pipelineSession(expiresAt: number) {
+    await env.DB.prepare(`INSERT OR IGNORE INTO scenario_sources
+        (scope_key, github_installation_id, github_repository_id, github_repository, default_branch, mode)
+      VALUES ('public', 1, 1, 'intar/scenarios', 'main', 'push')`).run();
+    await env.DB.prepare(`INSERT INTO pipeline_upload_sessions (id, token_hash, scope_key, github_repository_id, github_repository,
+        ref, sha, rev, run_id, run_attempt, runner_environment, job_workflow_sha, expires_at)
+      VALUES ('session-1', 'hash', 'public', 1, 'intar/scenarios', 'refs/heads/main', 'sha', 'rev', '1', 1, 'github-hosted', 'sha', ?1)`)
+      .bind(expiresAt).run();
+  }
+
+  async function issue(query: string, authorization?: string, workerEnv = heliopolisEnv) {
+    const headers = new Headers(authorization ? { authorization } : {});
+    return handleHeliopolisToken(new Request(`${ORIGIN}/heliopolis/token?${query}`, { headers }), workerEnv);
+  }
+
+  /** The verified claims of an issued token. */
+  async function claims(response: Response): Promise<Record<string, unknown>> {
+    expect(response.status).toBe(200);
+    const { token, access_token, registry } = await response.json() as { token: string; access_token: string; registry: string };
+    expect(access_token).toBe(token);
+    expect(registry).toBe("https://heliopolis.test");
+    const [header, payload, signature] = token.split(".") as [string, string, string];
+    const bytes = (part: string) => Uint8Array.from(atob(part.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+    expect(JSON.parse(new TextDecoder().decode(bytes(header)))).toEqual({ alg: "EdDSA", typ: "JWT" });
+    expect(await crypto.subtle.verify({ name: "Ed25519" }, publicKey, bytes(signature), new TextEncoder().encode(`${header}.${payload}`))).toBe(true);
+    const body = JSON.parse(new TextDecoder().decode(bytes(payload))) as Record<string, unknown>;
+    expect(body).toMatchObject({ iss: "https://intar.dev", aud: "heliopolis" });
+    expect((body.exp as number) - (body.iat as number)).toBeLessThanOrEqual(300);
+    return body;
+  }
+
+  it("grants a host the machine images it is assigned", async () => {
+    const query = ["scope=repository:machines:pull", `digest=${learner.manifest}`, `digest=${other.manifest}`].join("&");
+    for (const authorization of [`Bearer ${personalJwt}`, `Basic ${btoa(`personal:${c2("personal")}`)}`]) {
+      const body = await claims(await issue(query, authorization));
+      expect(body.sub).toBe("host:personal");
+      expect(body.budget).toBeUndefined();
+      expect(body.access).toEqual([
+        { type: "repository", name: "machines", actions: ["pull"], digests: [learner.manifest] },
+      ]);
+    }
+    // Kino artifacts and specs stay in R2, behind /v2.
+    expect((await issue(`scope=repository:specs:pull&digest=${learnSpec.digest}`, `Bearer ${personalJwt}`)).status).toBe(400);
+    expect((await issue("scope=repository:kino:pull", `Bearer ${personalJwt}`)).status).toBe(400);
+    // A host never pushes, and a disabled host gets nothing.
+    expect((await claims(await issue("scope=repository:machines:pull,push", `Bearer ${personalJwt}`))).access).toEqual([]);
+    await env.DB.prepare("UPDATE agent_hosts SET disabled = 1 WHERE id = 'personal'").run();
+    expect((await issue(query, `Basic ${btoa(`personal:${c2("personal")}`)}`)).status).toBe(401);
+  });
+
+  it("grants builders and pipelines push only, and a pipeline a budget", async () => {
+    const query = "scope=repository:machines:pull,push";
+    // The publish token pushes Kino artifacts, which stay in R2.
+    expect((await issue(query, "Bearer publish-secret")).status).toBe(401);
+    const builder = await claims(await issue(query, `Bearer ${builderJwt}`));
+    expect(builder).toMatchObject({ sub: "builder:builder", access: [{ type: "repository", name: "machines", actions: ["push"] }] });
+    await pipelineSession(Date.now() + 600_000);
+    const pipeline = await claims(await issue(query, "Bearer ips_session"));
+    expect(pipeline).toMatchObject({
+      sub: "pipeline:session-1",
+      access: [{ type: "repository", name: "machines", actions: ["push"] }],
+      budget: { id: "pipeline:session-1", bytes: expect.any(Number) },
+    });
+    expect((await issue(query, "Bearer ips_closed")).status).toBe(401);
+  });
+
+  it("signs what Heliopolis verifies", async () => {
+    // crates/heliopolis/tests/registry.rs verifies this exact token with the key's public half.
+    const key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIN2Vvsw4gDRp05xJfQAVqmsoz1Mz9gwOwTKIcCrKIPFB\n-----END PRIVATE KEY-----\n";
+    expect(await sign(key, { iss: "https://intar.dev", aud: "heliopolis", sub: "pipeline:session-1", iat: 1764000000, nbf: 1764000000,
+      exp: 4102444800, access: [{ type: "repository", name: "machines", actions: ["push"] }],
+      budget: { id: "pipeline:session-1", bytes: 17179869184 } })).toBe("eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2ludGFyLmRldiIsImF1ZCI6ImhlbGlvcG9saXMiLCJzdWIiOiJwaXBlbGluZTpzZXNzaW9uLTEiLCJpYXQiOjE3NjQwMDAwMDAsIm5iZiI6MTc2NDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwLCJhY2Nlc3MiOlt7InR5cGUiOiJyZXBvc2l0b3J5IiwibmFtZSI6Im1hY2hpbmVzIiwiYWN0aW9ucyI6WyJwdXNoIl19XSwiYnVkZ2V0Ijp7ImlkIjoicGlwZWxpbmU6c2Vzc2lvbi0xIiwiYnl0ZXMiOjE3MTc5ODY5MTg0fX0.hSZ3xP5Wnp4_JfICQowM9D4yv3nxX98Mf1fNLyt7XgNNph3NirROrVlusS1YvdbDDr7Ji2pEuSuH1CpokwiODA");
+  });
+
+  it("ends a token with its credential", async () => {
+    const soon = Date.now() + 60_000;
+    await pipelineSession(soon);
+    const pipeline = await claims(await issue("scope=repository:machines:push", "Bearer ips_session"));
+    expect(pipeline.exp).toBe(Math.floor(soon / 1000));
+    // The desktop app's token: no active run names anything, but the token ends with the app's.
+    await env.DB.prepare(desktopClientSeed).run();
+    const secret = "secret-desktop-0123456789abcdef";
+    await env.DB.prepare(`INSERT INTO oauth_access_token (id, token, client_id, session_id, user_id, expires_at, revoked, scopes)
+      VALUES ('desktop', ?1, ?2, NULL, 'runner-owner', ?3, NULL, ?4)`)
+      .bind(await hashStoredOAuthToken(secret), DESKTOP_OAUTH_CLIENT_ID, soon, JSON.stringify(["offline_access", "local-runs"])).run();
+    const desktop = await claims(await issue(`scope=repository:machines:pull&digest=${learner.manifest}`, `Bearer ${secret}`));
+    expect(desktop).toMatchObject({ sub: "user:runner-owner", access: [], exp: Math.floor(soon / 1000) });
+    // A builder's enrollment credential over Basic is no push credential.
+    expect((await issue("scope=repository:machines:push", `Basic ${btoa(`builder:${c2("builder")}`)}`)).status).toBe(401);
+  });
+
+  it("challenges, validates and stays off without a key or a registry", async () => {
+    const anonymous = await issue("scope=repository:machines:pull");
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get("www-authenticate")).toBe(`Bearer realm="${ORIGIN}/heliopolis/token",service="heliopolis"`);
+    const forged = await issue("scope=repository:machines:pull", "Bearer not-a-desktop-token-at-all");
+    expect(forged.headers.get("www-authenticate")).toContain('error="invalid_token"');
+    expect((await issue("scope=repository:library/app:pull", `Bearer ${personalJwt}`)).status).toBe(400);
+    expect((await issue("digest=sha256:nothex", `Bearer ${personalJwt}`)).status).toBe(400);
+    expect((await issue("scope=repository:machines:pull", `Bearer ${personalJwt}`, testEnv())).status).toBe(404);
+    const keyOnly = { ...heliopolisEnv, HELIOPOLIS_URL: " " } as Cloudflare.Env;
+    expect((await issue("scope=repository:machines:pull", `Bearer ${personalJwt}`, keyOnly)).status).toBe(404);
+    limited = true;
+    expect((await issue("scope=repository:machines:pull", `Bearer ${personalJwt}`)).status).toBe(429);
   });
 });
 

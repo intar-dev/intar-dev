@@ -103,5 +103,17 @@
       "tools/workflows/release/build-jumper-macos.sh",
       "tools/workflows/qemu/pins.txt"
     ]
+  },
+  {
+    "project": "heliopolis",
+    "prefix": "heliopolis",
+    "package": "heliopolis",
+    "binary": "heliopolis",
+    "manifest": "crates/heliopolis/Cargo.toml",
+    "runner": "namespace-profile-linux-amd64-chonky",
+    "paths": [
+      "crates/heliopolis/**",
+      "crates/intar-observability/**"
+    ]
   }
 ]
