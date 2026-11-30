@@ -798,6 +798,8 @@ mod pipeline {
                 (201, r#"{"ok":true,"token":"ips_s"}"#.to_owned())
             }
             ("POST", "/registry/v1/upload-sessions") => (200, r#"{"session_id":"a-1"}"#.to_owned()),
+            // Heliopolis is off: blobs go to intar.
+            ("GET", path) if path.starts_with("/heliopolis/token") => (404, "{}".to_owned()),
             ("HEAD", _) => (404, String::new()),
             ("POST", path) if path.contains("/result") => (201, recorded.clone()),
             _ => (200, r#"{"ok":true}"#.to_owned()),
@@ -838,6 +840,8 @@ mod pipeline {
                 (201, r#"{"ok":true,"token":"ips_s"}"#.to_owned())
             }
             ("POST", "/registry/v1/upload-sessions") => (200, r#"{"session_id":"a-1"}"#.to_owned()),
+            // Heliopolis is off: blobs go to intar.
+            ("GET", path) if path.starts_with("/heliopolis/token") => (404, "{}".to_owned()),
             ("PUT", path) if path.contains("/manifests/") => (
                 403,
                 r#"{"error":"no","code":"build_key_not_in_bundle"}"#.to_owned(),
