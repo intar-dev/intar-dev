@@ -5,8 +5,11 @@ import { sign } from "./heliopolis-token";
  * `HELIOPOLIS_URL` is unset, images live in R2 and nothing here is used.
  */
 
+/** What the Worker and the registry cleanup worker need to reach Heliopolis. */
+export type HeliopolisEnv = { HELIOPOLIS_URL?: string | undefined; HELIOPOLIS_TOKEN_KEY?: string | undefined };
+
 /** Whether machine images are pushed to Heliopolis rather than to R2. Kino artifacts and specs always stay in R2. */
-export function heliopolisEnabled(env: Cloudflare.Env): boolean {
+export function heliopolisEnabled(env: HeliopolisEnv): boolean {
   return Boolean(env.HELIOPOLIS_URL?.trim() && env.HELIOPOLIS_TOKEN_KEY?.trim());
 }
 
@@ -20,7 +23,7 @@ const REQUEST_MS = 30_000;
 export class HeliopolisUnavailable extends Error {}
 
 /** A request to Heliopolis, its failures all {@link HeliopolisUnavailable}. */
-async function request(env: Cloudflare.Env, path: string, init: RequestInit): Promise<Response> {
+async function request(env: HeliopolisEnv, path: string, init: RequestInit): Promise<Response> {
   try {
     const key = env.HELIOPOLIS_TOKEN_KEY!.trim();
     const headers = new Headers(init.headers);
@@ -34,11 +37,11 @@ async function request(env: Cloudflare.Env, path: string, init: RequestInit): Pr
 }
 let cached: { key: string; token: string; until: number } | null = null;
 
-/** A token that reads and registers machine images, minted for a few minutes and reused within them. */
+/** A token that reads and registers machine images and writes their root set, minted for a few minutes and reused within them. */
 async function workerToken(key: string): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   if (cached?.key === key && cached.until > now + 30) return cached.token;
-  const access = [{ type: "repository", name: "machines", actions: ["pull", "push"] }];
+  const access = [{ type: "repository", name: "machines", actions: ["pull", "push", "roots"] }];
   const token = await sign(key, {
     iss: "https://intar.dev", aud: "heliopolis", sub: "worker", iat: now, nbf: now, exp: now + TOKEN_SECONDS, access,
   });
@@ -94,4 +97,18 @@ export async function heliopolisRead(
   }
   const bytes = await response.arrayBuffer();
   return bytes.byteLength > limit ? null : bytes;
+}
+
+/**
+ * Replaces the root set of `machines` with `digests`: Heliopolis's GC keeps
+ * them, what they reference, and every link younger than its grace period.
+ */
+export async function heliopolisWriteRoots(env: HeliopolisEnv, digests: string[]): Promise<void> {
+  const response = await request(env, "/v2/machines/roots", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ digests }),
+  });
+  await response.body?.cancel();
+  if (response.status !== 204) throw new HeliopolisUnavailable(`Heliopolis answered ${response.status} to the root set`);
 }

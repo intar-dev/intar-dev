@@ -2,7 +2,7 @@
 
 import { env } from "cloudflare:workers";
 import { createExecutionContext } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { blob } from "@/control-plane/image-registry/oci-test-fixtures";
 import { revisionDoc, specBlob, store } from "@/lib/scenario-runs/revision-test-fixtures";
 import { admitInternalRegistryOperation, setRegistryEnforcement } from "@/lib/image-registry-admission";
@@ -680,6 +680,91 @@ describe("the OCI sweep", () => {
       expect([...report.unrootedManifestSample].sort()).toEqual([...orphans].sort());
       expect(report.removedManifests).toBe(0);
       expect(await rows("registry_manifests")).toBe(3);
+    });
+  });
+
+  describe("with Heliopolis on", () => {
+    let heliopolisEnv: OciSweepEnv;
+    let written: string[][];
+    let status: number;
+
+    beforeEach(async () => {
+      const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
+      const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey) as ArrayBuffer);
+      heliopolisEnv = {
+        ...env, HELIOPOLIS_URL: "https://heliopolis.test",
+        HELIOPOLIS_TOKEN_KEY: `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----\n`,
+      };
+      written = [];
+      status = 204;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        expect(String(input)).toBe("https://heliopolis.test/v2/machines/roots");
+        expect(init?.method).toBe("PUT");
+        written.push((JSON.parse(String(init?.body)) as { digests: string[] }).digests);
+        return new Response(null, { status });
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Machine images whose rows D1 holds and whose objects only Heliopolis has. */
+    async function moved(count: number): Promise<string[]> {
+      const digests: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const digest = await image();
+        await bucket.delete(await closure(digest));
+        digests.push(digest);
+      }
+      return digests;
+    }
+
+    it("writes the machine roots to Heliopolis and sweeps R2 for the rest", async () => {
+      const inR2 = await image();
+      const elsewhere = await moved(4);
+      const artifact = await kino();
+      const orphan = await image();
+      const orphanKeys = await closure(orphan);
+      await seedDesired(desiredDoc({ cached_images: [inR2, ...elsewhere] }));
+      const pins = JSON.stringify({ 3: { current: artifact } });
+
+      const report = await delete_({}, later(), pins, heliopolisEnv);
+
+      expect(report.faults).toEqual([]);
+      expect(report.error).toBeNull();
+      // Every machine manifest with a row when the set is written, the orphan
+      // too: its row goes later in the pass. The Kino artifact stays in R2.
+      expect(written).toEqual([[inR2, ...elsewhere, orphan].sort()]);
+      expect(report.heliopolisRoots).toBe(6);
+      expect(await present([...await closure(inR2), ...await closure(artifact)])).toBe(true);
+      expect(await absent(orphanKeys)).toBe(true);
+    });
+
+    it("still stops when a Kino artifact is missing from R2, and writes no root set", async () => {
+      await moved(1);
+      const artifact = await kino();
+      await bucket.delete(key(artifact));
+      const orphanKeys = await closure(await image());
+
+      const report = await delete_({}, later(), JSON.stringify({ 3: { current: artifact } }), heliopolisEnv);
+
+      expect(report.faults.map((fault) => fault.code)).toContain("referenced_object_missing");
+      expect(written).toEqual([]);
+      expect(await present(orphanKeys)).toBe(true);
+    });
+
+    it("deletes nothing when Heliopolis refuses the root set", async () => {
+      status = 503;
+      const orphan = await image();
+      const orphanKeys = await closure(orphan);
+
+      const report = await delete_({}, later(), "", heliopolisEnv);
+
+      expect(report.error).toMatch(/503/);
+      expect(report.completed).toBe(false);
+      expect(await present(orphanKeys)).toBe(true);
+      expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM registry_manifests WHERE digest = ?1").bind(orphan).first("n")).toBe(1);
     });
   });
 });
