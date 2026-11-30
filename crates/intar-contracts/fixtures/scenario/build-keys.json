@@ -625,13 +625,13 @@
       "keys": {
         "images": {},
         "machines": {
-          "cp1": "sha256:b485ce8a85895bc45a7643d780891fd9d52386f2f0742aec6f0392641b79233f",
-          "mgmt": "sha256:2f2531ecb4c4567edfc1eb5e619e67fad15d7e3b717cf870cc55b13c8f317eba",
-          "wk1": "sha256:193057df40b83a25443808cf87fc34adb6f47516614117edd3c66ea2505a767b",
-          "wk2": "sha256:24b5df6473921d55d5914e5327621c21b1fa13d9b17de7093e68bce1436c5990"
+          "cp1": "sha256:2af87c5d9c0a9dc620d321b69d9de0ed789bdc62bc1a1769c8a5a603b09f6f09",
+          "mgmt": "sha256:f2607192d86731ec510b4e58a9bf0c2623c6de2c7648d65858edd07d7b42fd41",
+          "wk1": "sha256:437cacb7730d4b3033f61e59fefa75da68e0e53b081d2af4ae59c9fa23b9bf69",
+          "wk2": "sha256:d4c400d39bb5cb8a3fe8b53eba58e22d4390960ce12c9f6e81a95783ca7e85b4"
         },
         "clusters": {
-          "lab": "sha256:ef71c936c726cdd9c9eeee3ab64b69103ea4f8aec77371d971b17276e10ccb3b"
+          "lab": "sha256:bfa7d97b7fd85ffe1f31875169087ee14add4487526b88b47f157afb9df7db0a"
         }
       }
     },
@@ -725,13 +725,13 @@
       "keys": {
         "images": {},
         "machines": {
-          "cp1": "sha256:b485ce8a85895bc45a7643d780891fd9d52386f2f0742aec6f0392641b79233f",
-          "mgmt": "sha256:2f2531ecb4c4567edfc1eb5e619e67fad15d7e3b717cf870cc55b13c8f317eba",
-          "wk1": "sha256:193057df40b83a25443808cf87fc34adb6f47516614117edd3c66ea2505a767b",
-          "wk2": "sha256:24b5df6473921d55d5914e5327621c21b1fa13d9b17de7093e68bce1436c5990"
+          "cp1": "sha256:2af87c5d9c0a9dc620d321b69d9de0ed789bdc62bc1a1769c8a5a603b09f6f09",
+          "mgmt": "sha256:f2607192d86731ec510b4e58a9bf0c2623c6de2c7648d65858edd07d7b42fd41",
+          "wk1": "sha256:437cacb7730d4b3033f61e59fefa75da68e0e53b081d2af4ae59c9fa23b9bf69",
+          "wk2": "sha256:d4c400d39bb5cb8a3fe8b53eba58e22d4390960ce12c9f6e81a95783ca7e85b4"
         },
         "clusters": {
-          "lab": "sha256:ef71c936c726cdd9c9eeee3ab64b69103ea4f8aec77371d971b17276e10ccb3b"
+          "lab": "sha256:bfa7d97b7fd85ffe1f31875169087ee14add4487526b88b47f157afb9df7db0a"
         }
       }
     },
@@ -825,13 +825,13 @@
       "keys": {
         "images": {},
         "machines": {
-          "cp1": "sha256:2fe8e7d3080caeb2855e4f7ee022b685564472c6a5d86d32d75db3b579cabe9a",
-          "mgmt": "sha256:58914033daad4d0380597ad8e9e3f1d3a57da07fae7cf315c3611dd23f05b99e",
-          "wk1": "sha256:99508bc22778dbf3a062a900635fc14cd57c602e7a6f6a892042da6337016c29",
-          "wk2": "sha256:73f088292487b5926e972fd1058a0b896a3cf652d0db86c770b559f5dc8d115e"
+          "cp1": "sha256:7719f57452dd1c6b1a4690ddb6f799ab90d03c1be84968a6854babc39ae618a4",
+          "mgmt": "sha256:d3e12ba07c0173124476e6622de5ce29835a9f5eb716fc237d1dedfd260a67d8",
+          "wk1": "sha256:0033da9e0e3c48c7b78b5811cb947425b29a19d6215bc91d621525c308475216",
+          "wk2": "sha256:654a29965158ec29478b3afafae7f2191fd452dd93a22cbd5f2f818559692ae7"
         },
         "clusters": {
-          "lab": "sha256:bc50bd7e390b5f29e1c02fc63f41727e52021723aa566b4975ee39cdec0a201c"
+          "lab": "sha256:0d21b8ea4b48d08e029ebb92b79d25bce34808a6c77cabf6a7d1d773806e7893"
         }
       }
     },
@@ -925,13 +925,13 @@
       "keys": {
         "images": {},
         "machines": {
-          "cp1": "sha256:f2cb75ca97518d4d1a82868f3d1d5df3e79242549393308d8eb14d597c11bed3",
-          "mgmt": "sha256:f00afcfdcd2211ef8f26dc16dacc07c0a07b265ed7b542867d37889dea33ce6f",
-          "wk1": "sha256:a90dec83155558b2870275c050c56a73a406ddfefd7594e548f098895c607d81",
-          "wk2": "sha256:4d2462a605cea6995a8b30d730f2e8057a81ce8fa917c1b9894d4b428730e279"
+          "cp1": "sha256:de247ead033b5e88081f85f977dee58d2b05cbe1edf4b56db640fd902fe8f86d",
+          "mgmt": "sha256:b631c94b4e51b7530000740ee4ed8981eae6cbe6ead6f0ca7f9e454561e1feef",
+          "wk1": "sha256:3afb19e41137ecb6324525cb9f2ff4b4bd80bf182c53440483876730a183778a",
+          "wk2": "sha256:18192ba5d79b8c37703af213716e09a0669f1fb6b411545dc23c45bad6d6af92"
         },
         "clusters": {
-          "lab": "sha256:0d6419f66104e740d63f81b282f92f694ed5517cb895e82c8ff2b9c6e426114e"
+          "lab": "sha256:de9b5cfe749093708306e7bdc1ad25259f4b76c78def548eea209c4fd55dca57"
         }
       }
     },
@@ -1030,13 +1030,13 @@
       "keys": {
         "images": {},
         "machines": {
-          "cp1": "sha256:028b98b5261d8203a4bb20f9b798f6ec29b2e168a3e7f8f5bda6be34c89fd80a",
-          "mgmt": "sha256:deb626e34255f1db16c3b1de9ca50070877939d818a2d0aa22e27840e47748d3",
-          "wk1": "sha256:43f2ba7620fe9233373e2fb289437f89e1f56d37bb05d2d038d28280ebabbb7f",
-          "wk2": "sha256:d10c2ed3c06b8d06df286152f2ebf8658dccc7df25b7799a35e27e58b886d30d"
+          "cp1": "sha256:52bad30817df40b4afb235162cbce371d802f018e51b4a58575a0c9cc3ac4cda",
+          "mgmt": "sha256:dfbacb066c48e4067a291ec26223753c3a63dbe449eed0cdc8bdbc7d1e566d79",
+          "wk1": "sha256:356281132a8bc50fb714967d24b586020b6f62e674c434f23878bed6d2408ddb",
+          "wk2": "sha256:08b82ad3540d68860219a3a271c5829f014524f718244cfd1056e7a6bdd37802"
         },
         "clusters": {
-          "lab": "sha256:f69356914a050f4a742cd3b05c6d548fb2337ad27e7353635769e5409e75780d"
+          "lab": "sha256:29a0b061c6ae399a954f65c699e16ca90babd1ac099b56aec5c8c724eedb7c1d"
         }
       }
     }
