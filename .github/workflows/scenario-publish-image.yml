@@ -216,13 +216,14 @@ jobs:
 
           summary "- Runner: ${threads} threads, ${memory_mib} MiB; ${how} on ${cpus} processors; cache \`${CACHE}\`."
 
-          # Bake, check, boot. The output goes to the log directory.
+          # Bake, check, boot. The output goes to the log directory; the
+          # CLI's log, its stderr, also to the job's log as it happens.
           out="${work}/out/${ARCH}"
           built=0
           # shellcheck disable=SC2024 # the logs are this job's user's, the build is root's
           sudo "${cli}" build "${target}" --arch "${ARCH}" --out "${out}" --root "${work}/source" \
             --config "${config}" --kino "${work}/tools/kino/${ARCH}/kino" --cpus "${cpus}" \
-            < /dev/null > "${work}/logs/${ARCH}.out" 2> "${work}/logs/${ARCH}.err" || built=$?
+            < /dev/null 2>&1 > "${work}/logs/${ARCH}.out" | tee "${work}/logs/${ARCH}.err" >&2 || built=$?
           grep -a '^base_s=\|^boot_s=' "${work}/logs/${ARCH}.out" || true
           if [ "${built}" != 0 ]; then
             summary "- Built and booted: failed."
@@ -257,7 +258,7 @@ jobs:
             while :; do
               status=0
               "${cli}" push --image "${out}" --url "${INTAR_ORIGIN}" --rev "${REV}" \
-                < /dev/null > "${work}/logs/${ARCH}.push" 2> "${work}/logs/${ARCH}.push.err" || status=$?
+                < /dev/null 2>&1 > "${work}/logs/${ARCH}.push" | tee "${work}/logs/${ARCH}.push.err" >&2 || status=$?
               tries=$((tries + 1))
               # `push` waits out a busy registry for about twenty minutes by
               # itself; twice more is enough.
