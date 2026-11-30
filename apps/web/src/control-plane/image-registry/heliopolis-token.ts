@@ -4,6 +4,7 @@ import { PIPELINE_SESSION_MAX_BYTES, readPipelineSessionToken } from "@/lib/pipe
 import { decodeBase64Url, encodeBase64Url } from "@/lib/base64url";
 import { JWT_RE, audit, ociError, readGrant, readHostCredential, readLocalRunGrant } from "./oci";
 import { DIGEST_RE } from "./push";
+import { heliopolisEnabled } from "./heliopolis";
 
 /**
  * `GET /heliopolis/token`: tokens for Heliopolis, the S3 registry of machine
@@ -11,7 +12,9 @@ import { DIGEST_RE } from "./push";
  * specs stay in R2 behind `/v2`. A client names what it
  * is about to do, `scope=repository:<name>:<actions>` with one
  * `digest=sha256:…` per root it reads, and gets what it asked for that its
- * credential allows; whatever is not allowed is left out of the token.
+ * credential allows; whatever is not allowed is left out of the token. The
+ * answer names the registry. While Heliopolis is off the route answers 404,
+ * and a client keeps the Worker's `/v2` and `/registry/v1`.
  *
  * - An agent host: `pull` of the machine images it is assigned (the grant
  *   SQL of `/v2`).
@@ -40,11 +43,12 @@ type Principal = { notAfter?: number | undefined } & (
   | { kind: "pipeline"; sessionId: string });
 
 export async function handleHeliopolisToken(request: Request, env: Cloudflare.Env): Promise<Response> {
-  const key = env.HELIOPOLIS_TOKEN_KEY?.trim();
-  if (!key) return ociError(404, "NAME_UNKNOWN", "Heliopolis is not configured");
+  if (!heliopolisEnabled(env)) return ociError(404, "NAME_UNKNOWN", "Heliopolis is not configured");
+  const key = env.HELIOPOLIS_TOKEN_KEY!.trim();
+  const registry = env.HELIOPOLIS_URL!.trim().replace(/\/+$/, "");
   if (request.method !== "GET") return ociError(405, "UNSUPPORTED", "token requests are GET");
   const ip = request.headers.get("cf-connecting-ip")?.trim() || "unknown";
-  const { success } = await env.REGISTRY_TOKEN_RATE_LIMITER.limit({ key: `ip:${ip}` });
+  const { success } = await env.HELIOPOLIS_TOKEN_RATE_LIMITER.limit({ key: `ip:${ip}` });
   if (!success) {
     const response = ociError(429, "TOOMANYREQUESTS", "too many token requests");
     response.headers.set("retry-after", "60");
@@ -90,7 +94,7 @@ export async function handleHeliopolisToken(request: Request, env: Cloudflare.En
     exp,
   });
   return Response.json(
-    { token, access_token: token, expires_in: exp - now, issued_at: new Date(now * 1000).toISOString() },
+    { token, access_token: token, expires_in: exp - now, issued_at: new Date(now * 1000).toISOString(), registry },
     { headers: { "cache-control": "no-store" } },
   );
 }
@@ -141,7 +145,7 @@ async function authenticate(request: Request, env: Cloudflare.Env): Promise<Prin
   if (!caller.ok) return null;
   const expiresAt = await env.DB.prepare("SELECT expires_at FROM oauth_access_token WHERE id = ?1")
     .bind(caller.accessTokenId).first<number>("expires_at");
-  return { kind: "user", userId: caller.userId, notAfter: Math.floor(Number(expiresAt ?? 0) / 1000) };
+  return { kind: "user", userId: caller.userId, notAfter: expiresAt ? Math.floor(expiresAt / 1000) : undefined };
 }
 
 /** The `exp` of the request's Bearer JWT, already verified. */

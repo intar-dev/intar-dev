@@ -27,6 +27,7 @@ let limited = false;
 const testEnv = () => ({
   ...env,
   REGISTRY_TOKEN_RATE_LIMITER: { limit: async () => ({ success: !limited }) },
+  HELIOPOLIS_TOKEN_RATE_LIMITER: { limit: async () => ({ success: !limited }) },
 }) as Cloudflare.Env;
 
 interface Stored { manifest: string; blobs: PushedBlob[] }
@@ -393,7 +394,7 @@ describe("/heliopolis/token", () => {
     publicKey = pair.publicKey;
     const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey) as ArrayBuffer);
     const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----\n`;
-    heliopolisEnv = { ...testEnv(), HELIOPOLIS_TOKEN_KEY: pem, REGISTRY_PUBLISH_TOKEN: "publish-secret" } as Cloudflare.Env;
+    heliopolisEnv = { ...testEnv(), HELIOPOLIS_URL: "https://heliopolis.test/", HELIOPOLIS_TOKEN_KEY: pem, REGISTRY_PUBLISH_TOKEN: "publish-secret" } as Cloudflare.Env;
     providePipelineSessionLookup(async (_env, token) => (token === "ips_session" ? "session-1" : null));
   });
 
@@ -416,8 +417,9 @@ describe("/heliopolis/token", () => {
   /** The verified claims of an issued token. */
   async function claims(response: Response): Promise<Record<string, unknown>> {
     expect(response.status).toBe(200);
-    const { token, access_token } = await response.json() as { token: string; access_token: string };
+    const { token, access_token, registry } = await response.json() as { token: string; access_token: string; registry: string };
     expect(access_token).toBe(token);
+    expect(registry).toBe("https://heliopolis.test");
     const [header, payload, signature] = token.split(".") as [string, string, string];
     const bytes = (part: string) => Uint8Array.from(atob(part.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
     expect(JSON.parse(new TextDecoder().decode(bytes(header)))).toEqual({ alg: "EdDSA", typ: "JWT" });
@@ -488,7 +490,7 @@ describe("/heliopolis/token", () => {
     expect((await issue("scope=repository:machines:push", `Basic ${btoa(`builder:${c2("builder")}`)}`)).status).toBe(401);
   });
 
-  it("challenges, validates and stays off without a key", async () => {
+  it("challenges, validates and stays off without a key or a registry", async () => {
     const anonymous = await issue("scope=repository:machines:pull");
     expect(anonymous.status).toBe(401);
     expect(anonymous.headers.get("www-authenticate")).toBe(`Bearer realm="${ORIGIN}/heliopolis/token",service="heliopolis"`);
@@ -497,6 +499,8 @@ describe("/heliopolis/token", () => {
     expect((await issue("scope=repository:library/app:pull", `Bearer ${personalJwt}`)).status).toBe(400);
     expect((await issue("digest=sha256:nothex", `Bearer ${personalJwt}`)).status).toBe(400);
     expect((await issue("scope=repository:machines:pull", `Bearer ${personalJwt}`, testEnv())).status).toBe(404);
+    const keyOnly = { ...heliopolisEnv, HELIOPOLIS_URL: " " } as Cloudflare.Env;
+    expect((await issue("scope=repository:machines:pull", `Bearer ${personalJwt}`, keyOnly)).status).toBe(404);
     limited = true;
     expect((await issue("scope=repository:machines:pull", `Bearer ${personalJwt}`)).status).toBe(429);
   });
