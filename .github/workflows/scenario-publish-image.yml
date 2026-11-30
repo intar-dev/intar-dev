@@ -3,7 +3,7 @@ name: Intar scenario image
 # One image of a publish: its amd64 build, then its arm64 build, each a job.
 # A Talos cluster (`cluster:SCENARIO/CLUSTER`) is one image here: all its
 # machines are baked together and recorded as one set.
-# Only scenario-publish.yml calls this, once an image and one image at a time;
+# Only scenario-publish.yml calls this, once an image, `parallel` at a time;
 # a scenario repository calls that workflow, never this one.
 
 on:
