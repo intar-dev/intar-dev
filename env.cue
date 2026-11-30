@@ -169,12 +169,13 @@ schema.#Project & {
 			sh -n apps/web/public/install.sh deploy/personal-metal/package.sh
 			"""}
 
-		// The Stargate host scripts run as root on the gateway.
+		// The Stargate and Heliopolis host scripts run as root on their hosts.
 		"host-scripts": #Bash & {_script: """
 			shopt -s nullglob
 			for script in \\
 			  deploy/stargate/scripts/intar-deploy-stargate \\
 			  deploy/stargate/scripts/bootstrap-deploy-user \\
+			  deploy/heliopolis/scripts/intar-deploy-heliopolis \\
 			  tools/ci/*.sh \\
 			  tools/workflows/*/*.sh; do
 			  test -x "${script}"
@@ -192,6 +193,7 @@ schema.#Project & {
 			if git grep -nI -E '[[:blank:]]+$' -- \\
 			  '.github/workflows/*.yml' \\
 			  'deploy/stargate/scripts/*' \\
+			  'deploy/heliopolis/scripts/*' \\
 			  'tools/ci/*.sh' \\
 			  'tools/workflows/*/*.sh'; then
 			  echo 'Trailing whitespace found in a workflow or a host script.' >&2
