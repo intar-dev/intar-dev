@@ -50,11 +50,16 @@ domain() {
 }
 
 # The status of GET /v2/ on this host: 401 (a token is needed) means serving.
+# A trial against Let's Encrypt's staging directory has an untrusted chain.
 local_status() {
   local name
+  local trust=()
   name="$(domain)"
   [ -n "$name" ] || die "HELIOPOLIS_TLS_DOMAIN is not set in $CONFIG"
-  curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 \
+  if grep -qx 'HELIOPOLIS_TLS_STAGING=true' "$CONFIG"; then
+    trust=(--insecure)
+  fi
+  curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 "${trust[@]}" \
     --resolve "$name:443:127.0.0.1" "https://$name/v2/" || true
 }
 
