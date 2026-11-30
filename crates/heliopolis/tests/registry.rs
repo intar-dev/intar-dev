@@ -726,12 +726,12 @@ async fn gc_keeps_roots_and_deletes_the_rest() {
     // Roots need their own action.
     let reader =
         token(json!([{ "type": "repository", "name": "machines", "actions": ["pull", "push"] }]));
-    assert_eq!(
-        put_roots("machines", reader, vec![])
-            .await
-            .expect("roots")
-            .status(),
-        StatusCode::UNAUTHORIZED
+    let refused = put_roots("machines", reader, vec![]).await.expect("roots");
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        challenge(&refused).contains("scope=\"repository:machines:roots\""),
+        "{}",
+        challenge(&refused)
     );
 
     let report = heliopolis::collect(&registry.app).await.expect("GC");
@@ -1085,4 +1085,64 @@ async fn uploads_keep_checking_the_grant_and_the_budget() {
         .expect("spool")
         .count();
     assert_eq!(spooled, 9, "the first upload and the budget's eight");
+}
+
+#[tokio::test]
+async fn gc_follows_nested_indexes() {
+    let registry = start(Duration::ZERO, DAY, true).await;
+    let push = pusher("machines");
+    let (image, response) = registry
+        .push_image(&push, "machines", &[b"deep layer"], None)
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+    let index_of = |child: &str, media: &str, size: usize| {
+        serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": INDEX,
+            "manifests": [{ "mediaType": media, "digest": child, "size": size }],
+        }))
+        .expect("index JSON")
+    };
+    let mut child = (image.clone(), MANIFEST, manifest_of(&[b"deep layer"]).len());
+    for _ in 0..2 {
+        let index = index_of(&child.0, child.1, child.2);
+        let index_digest = digest(&index);
+        let response = registry
+            .client
+            .put(format!(
+                "{}/v2/machines/manifests/{index_digest}",
+                registry.url
+            ))
+            .bearer_auth(&push)
+            .header(header::CONTENT_TYPE, INDEX)
+            .body(index.clone())
+            .send()
+            .await
+            .expect("index push");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        child = (index_digest, INDEX, index.len());
+    }
+    let roots = registry
+        .client
+        .put(format!("{}/v2/machines/roots", registry.url))
+        .bearer_auth(&push)
+        .json(&json!({ "digests": [child.0] }))
+        .send()
+        .await
+        .expect("roots");
+    assert_eq!(roots.status(), StatusCode::NO_CONTENT);
+
+    let report = heliopolis::collect(&registry.app).await.expect("GC");
+    assert!(report.blobs.is_empty(), "{report:?}");
+    for path in [
+        format!("/v2/machines/manifests/{image}"),
+        format!("/v2/machines/blobs/{}", digest(b"deep layer")),
+    ] {
+        assert_eq!(
+            registry.get(Some(&push), &path).await.status(),
+            StatusCode::OK,
+            "{path}"
+        );
+    }
 }

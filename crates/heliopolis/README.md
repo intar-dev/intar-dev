@@ -48,7 +48,7 @@ without downtime.
 
 - `iss` and `aud` must equal the configured values. `exp` is required, and `nbf` is checked when present.
 - `access` follows the Docker token specification. The actions are `pull`, `push`, `delete` and `roots`, which writes the root set.
-- An entry with `digests` grants only those roots: a root manifest, everything that manifest references (one level deep, or through an index), or a root blob. Without `digests`, the entry grants the whole repository.
+- An entry with `digests` grants only those roots: a root manifest, everything that manifest references (through indexes at any depth), or a root blob. Without `digests`, the entry grants the whole repository.
 - `push` grants upload, manifest put and a blob `HEAD` in that repository. A `HEAD` shows only whether a blob exists, as the Worker's `HEAD` does today.
 - A client asks the token endpoint for exactly what it is about to read: `scope=repository:machines:pull` with one `digest=sha256:…` per image. The Worker grants the digests it allows, so tokens stay small and are never stale for a new assignment.
 - `budget` is optional. When present, every byte a push sends counts against `budget.id` as it arrives, so spooled uploads count too. A blob that turns out to be stored already is refunded. Heliopolis keeps the count on its own disk. A token with a budget may hold at most 8 open uploads, and an upload idle for an hour is dropped.

@@ -154,10 +154,23 @@ async fn serve(
         | Route::Manifest(name, _)
         | Route::Blob(name, _) => Some((*name).to_owned()),
     };
+    // The challenge names what a token for this request needs.
+    let action = match &route {
+        Route::Roots(_) => "roots",
+        _ => action_of(&method),
+    };
     let presented = bearer(&headers);
     let Some(claims) = presented.and_then(|token| app.verifier.verify(token)) else {
         let error = presented.map(|_| "invalid_token");
-        return challenge(&app, scope.as_deref(), action_of(&method), error);
+        tracing::info!(
+            event = "registry.request",
+            sub = "",
+            method = %method,
+            path,
+            status = StatusCode::UNAUTHORIZED.as_u16(),
+            error = error.unwrap_or("no_token"),
+        );
+        return challenge(&app, scope.as_deref(), action, error);
     };
     let sub = claims.sub.clone();
     let request = Request {
@@ -179,12 +192,9 @@ async fn serve(
         }
     };
     let response = match response.status() {
-        StatusCode::UNAUTHORIZED => challenge(
-            &app,
-            scope.as_deref(),
-            action_of(&method),
-            Some("insufficient_scope"),
-        ),
+        StatusCode::UNAUTHORIZED => {
+            challenge(&app, scope.as_deref(), action, Some("insufficient_scope"))
+        }
         _ => response,
     };
     tracing::info!(

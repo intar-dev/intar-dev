@@ -12,6 +12,8 @@ use anyhow::{Context, Result};
 
 /// The most open uploads one budget may hold.
 pub const MAX_OPEN_PER_BUDGET: usize = 8;
+/// The most open uploads in all, so tokens without a budget are bounded too.
+pub const MAX_OPEN: usize = 1024;
 
 pub struct Session {
     pub name: String,
@@ -31,6 +33,8 @@ pub struct Uploads {
     /// Every session's spooled bytes, at rest or in use.
     spooled: u64,
     budgeted_spooled: u64,
+    /// Open sessions, at rest or in use.
+    open_total: usize,
     open: HashMap<String, usize>,
     inflight: HashMap<String, u64>,
     stored: HashMap<String, u64>,
@@ -45,6 +49,9 @@ pub enum Refusal {
 
 impl Uploads {
     pub fn open(&mut self, id: String, mut session: Session) -> Result<(), Refusal> {
+        if self.open_total >= MAX_OPEN {
+            return Err(Refusal::TooManyOpen);
+        }
         if let Some((budget, _)) = &session.budget {
             let open = self.open.entry(budget.clone()).or_default();
             if *open >= MAX_OPEN_PER_BUDGET {
@@ -52,6 +59,7 @@ impl Uploads {
             }
             *open += 1;
         }
+        self.open_total += 1;
         session.touched = Instant::now();
         self.sessions.insert(id, session);
         Ok(())
@@ -128,6 +136,7 @@ impl Uploads {
     pub fn close(&mut self, state: &Path, session: &Session, stored: bool) -> Result<()> {
         let stored = stored || session.written;
         let _ = std::fs::remove_file(&session.path);
+        self.open_total = self.open_total.saturating_sub(1);
         self.spooled = self.spooled.saturating_sub(session.len);
         if let Some((budget, _)) = &session.budget {
             self.budgeted_spooled = self.budgeted_spooled.saturating_sub(session.len);
@@ -195,4 +204,25 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let partial = path.with_extension("partial");
     std::fs::write(&partial, bytes).with_context(|| format!("writing {}", partial.display()))?;
     std::fs::rename(&partial, path).with_context(|| format!("renaming to {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_without_a_budget_are_capped_too() {
+        let mut uploads = Uploads::default();
+        let session = || Session::new("n".into(), "s".into(), None, PathBuf::from("/nonexistent"));
+        for id in 0..MAX_OPEN {
+            assert!(uploads.open(id.to_string(), session()).is_ok());
+        }
+        assert!(matches!(
+            uploads.open("over".into(), session()),
+            Err(Refusal::TooManyOpen)
+        ));
+        let taken = uploads.take("0", "n", "s").expect("session 0");
+        uploads.close(Path::new(""), &taken, false).expect("close");
+        assert!(uploads.open("again".into(), session()).is_ok());
+    }
 }

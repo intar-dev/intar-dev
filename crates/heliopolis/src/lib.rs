@@ -86,25 +86,25 @@ impl App {
     }
 
     /// The digests manifest `digest` references: its config and layers, and
-    /// for an index its manifests and theirs. Errors when the bytes are gone.
+    /// for an index its manifests and theirs, at any depth. Errors when the
+    /// bytes are gone. Digests are content hashes, so the walk has no cycles.
     async fn references(&self, digest: &str) -> Result<Arc<Vec<String>>> {
         if let Some(found) = self.references.lock().await.get(digest) {
             return Ok(found.clone());
         }
-        let manifest = self.read_manifest(digest).await?;
         let mut all = Vec::new();
-        for (child, is_manifest) in descriptors(&manifest) {
-            if is_manifest {
-                let nested = self.read_manifest(&child.digest).await?;
-                all.extend(
-                    descriptors(&nested)
-                        .into_iter()
-                        .map(|(entry, _)| entry.digest),
-                );
+        let mut seen = HashSet::new();
+        let mut pending = vec![digest.to_owned()];
+        while let Some(current) = pending.pop() {
+            let manifest = self.read_manifest(&current).await?;
+            for (child, is_manifest) in descriptors(&manifest) {
+                if is_manifest && seen.insert(child.digest.clone()) {
+                    pending.push(child.digest.clone());
+                }
+                all.push(child.digest);
             }
-            all.push(child.digest);
         }
-        let all = Arc::new(all);
+        let all = Arc::new(dedup(all));
         let mut cache = self.references.lock().await;
         // ponytail: drop-all eviction; an LRU if GC passes start missing it.
         if cache.len() > 4096 {
