@@ -176,6 +176,9 @@ apply_release() {
   wait_ready || die "Heliopolis did not come up"
   [ "$(binary_sha256)" = "$new_sha256" ] || die "installed binary SHA-256 mismatch"
   started=0
+  # The trap runs after apply returns, when its locals are gone: clear it here.
+  trap - EXIT HUP INT TERM
+  rm -rf -- "$staging_dir"
 
   printf 'backup_id=%s\n' "$backup_id"
   plan
