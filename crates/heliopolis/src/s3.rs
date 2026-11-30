@@ -220,17 +220,25 @@ fn throttled(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
 }
 
-/// A `Retry-After` in seconds, at most 10.
+/// A `Retry-After`, in seconds or as an HTTP date, at most 10 seconds.
 fn retry_after(response: &Response) -> Option<Duration> {
-    let seconds: u64 = response
-        .headers()
-        .get(header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(Duration::from_secs(seconds.min(10)))
+    wait_for(response.headers().get(header::RETRY_AFTER)?.to_str().ok()?)
+}
+
+fn wait_for(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    let wait = match value.parse::<u64>() {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => {
+            let until =
+                OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+                    .ok()?;
+            (until - OffsetDateTime::now_utc())
+                .try_into()
+                .unwrap_or(Duration::ZERO)
+        }
+    };
+    Some(wait.min(Duration::from_secs(10)))
 }
 
 #[cfg(test)]
@@ -273,6 +281,23 @@ mod tests {
         )
         .expect("store");
         (store, seen)
+    }
+
+    #[test]
+    fn retry_after_is_seconds_or_an_http_date() {
+        assert_eq!(wait_for("3"), Some(Duration::from_secs(3)));
+        assert_eq!(wait_for("120"), Some(Duration::from_secs(10)));
+        let soon = (OffsetDateTime::now_utc() + time::Duration::seconds(5))
+            .format(&time::format_description::well_known::Rfc2822)
+            .expect("date")
+            .replace("+0000", "GMT");
+        let wait = wait_for(&soon).expect("an HTTP date");
+        assert!(wait > Duration::from_secs(3) && wait <= Duration::from_secs(5));
+        assert_eq!(
+            wait_for("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(wait_for("soon"), None);
     }
 
     #[tokio::test]
