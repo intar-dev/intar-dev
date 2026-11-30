@@ -27,8 +27,9 @@ name: Intar scenario publish
 #   a checkpoint is found again only by a build with the same number.
 # - Runs of one branch queue behind each other, so a text-only push waits for
 #   a running image build of the push before it.
-# - Each image Intar lacks is a job an architecture, and they run one at a
-#   time: an image's amd64 job, then its arm64 job, then the next image.
+# - Each image Intar lacks is a job an architecture: an image's amd64 job,
+#   then its arm64 job. `parallel` images build at once, one at a time by
+#   default; each takes a runner of each architecture while it builds.
 #   One image's failure leaves the others to build and push, and "Re-run
 #   failed jobs" builds only what failed. A publish that lacks more than 256
 #   images cannot start its image jobs. Without a cache every job starts
@@ -68,6 +69,13 @@ on:
         description: Where the image job keeps its caches between runs, `none` or `namespace`.
         type: string
         default: none
+      parallel:
+        description: >-
+          How many images build at once, each its amd64 then its arm64 job.
+          With `cache: namespace` each concurrent job mounts its own copy of
+          the cache volume, so what one of them adds may not reach the next.
+        type: number
+        default: 1
       build-only:
         description: >-
           A SCENARIO/MACHINE to build and boot for amd64 and then, when that
@@ -263,13 +271,12 @@ jobs:
          needs.publish.outputs.images != '[]') ||
         (inputs.build-only != '' && github.event_name == 'workflow_dispatch')
       )
-    # One image at a time, each in scenario-publish-image.yml: its amd64 job,
-    # then its arm64 job. A build fills a runner, and the jobs of a run mount
-    # the same cache volume one after the other. A manual build-only run has
-    # the one image it names.
+    # `parallel` images at a time, each in scenario-publish-image.yml: its
+    # amd64 job, then its arm64 job. A build fills a runner. A manual
+    # build-only run has the one image it names.
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: ${{ inputs.parallel }}
       matrix:
         # Not `image`: the workflow policy reads that key as a container image.
         spec: >-
