@@ -435,6 +435,8 @@ struct Registries {
     /// Authorization headers Heliopolis saw.
     heliopolis_auth: Vec<String>,
     heliopolis_origin: String,
+    /// Issue tokens Heliopolis does not take.
+    stale: bool,
 }
 type SharedRegistries = Arc<Mutex<Registries>>;
 
@@ -500,10 +502,13 @@ async fn serve_registries() -> (Subspace, SharedRegistries) {
             );
         }
         registries.issued += 1;
-        registries.current = format!("heliopolis-{}", registries.issued);
+        let token = format!("heliopolis-{}", registries.issued);
+        if !registries.stale {
+            registries.current.clone_from(&token);
+        }
         (
             StatusCode::OK,
-            Json(json!({ "token": registries.current, "expires_in": 300,
+            Json(json!({ "token": token, "expires_in": 300,
             "registry": registries.heliopolis_origin })),
         )
     }
@@ -623,6 +628,21 @@ async fn reads_a_machine_image_from_heliopolis_or_whole_from_intar() {
         b"blob"
     );
     assert_eq!(shared.lock().expect("lock").issued, 3);
+
+    // A fresh token refused too fails the fetch, after one renewal.
+    {
+        let mut registries = shared.lock().expect("lock");
+        registries.stale = true;
+        registries.current = "gone".into();
+    }
+    let error = body(&channel, IMAGE, "blobs", BLOB)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(error, Error::Refused { status: 401, .. }),
+        "{error}"
+    );
+    assert_eq!(shared.lock().expect("lock").issued, 4);
 }
 
 #[tokio::test]

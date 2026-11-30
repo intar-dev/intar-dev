@@ -709,8 +709,13 @@ impl Subspace {
             registry: Some(registry),
             token: granted.token,
             holds,
-            until: Instant::now()
-                + Duration::from_secs(granted.expires_in).saturating_sub(HELIOPOLIS_TOKEN_MARGIN),
+            // Half its life when it is that short: it ends with the sign-in.
+            until: Instant::now() + {
+                let lifetime = Duration::from_secs(granted.expires_in);
+                lifetime
+                    .saturating_sub(HELIOPOLIS_TOKEN_MARGIN)
+                    .max(lifetime / 2)
+            },
         })
     }
 
