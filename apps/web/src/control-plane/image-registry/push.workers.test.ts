@@ -358,16 +358,47 @@ describe("registry push routes with Heliopolis on", () => {
     expect(await env.DB.prepare("SELECT image_digest FROM machine_builds").first("image_digest")).toBe(digest);
   });
 
-  it("still reads what only R2 holds and refuses a config Heliopolis lacks", async () => {
-    // Pushed to R2 before the cut-over: the reads fall back to it.
+  it("keeps Kino artifacts in R2", async () => {
+    const config = await blob(JSON.stringify({ guest_contract: 3, version: "1.0.0" }));
+    const binary = await blob("kino binary");
+    await pushBlobs([config, binary], PUBLISH);
+    const { response, digest } = await putManifest(
+      manifestOf("application/vnd.intar.kino.v1", config, KINO_CONFIG_MEDIA_TYPE, [["application/octet-stream", binary]]), PUBLISH);
+    expect(response.status, await response.clone().text()).toBe(201);
+    expect(await env.VM_IMAGE_REGISTRY_BUCKET.head(`oci/sha256/${digest.slice(7)}`)).not.toBeNull();
+    expect(await readKinoPin({ ...workerEnv, KINO_PINS_JSON: JSON.stringify({ 3: { current: digest } }) }, 3))
+      .toEqual({ current: digest, previous: null });
+    expect(pushes).toEqual([]);
+  });
+
+  it("falls back to R2 for what it holds, and answers a Heliopolis failure as one to retry", async () => {
+    const heliopolisEnv = workerEnv;
+    // Pushed to R2 before the cut-over.
     workerEnv = env;
     const old = await machineImage();
     await pushBlobs(old.blobs);
     const before = (await putManifest(old.manifest)).digest;
+    workerEnv = heliopolisEnv;
+    const calls: string[] = [];
     vi.restoreAllMocks();
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 503 }));
-    workerEnv = { ...env, HELIOPOLIS_URL: "https://heliopolis.test", HELIOPOLIS_TOKEN_KEY: "unused" } as Cloudflare.Env;
-    // The token key is not a key: minting fails, the read falls back.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      calls.push(new URL(input instanceof Request ? input.url : String(input)).pathname);
+      return new Response(null, { status: 503 });
+    });
+    // Heliopolis fails, R2 holds it: the result is recorded.
     expect((await postResult(before, 2)).status).toBe(201);
+    expect(calls).toContain(`/v2/machines/manifests/${before}`);
+    // Held by neither: a failure to retry, settled, not an invalid manifest.
+    const opened = await call("POST", "/upload-sessions", { body: JSON.stringify({ intent: "image_build" }), headers: { "content-type": "application/json" } });
+    const session = ((await opened.json()) as { session_id: string }).session_id;
+    const fresh = await blob(JSON.stringify((await machineImage(BUILD_KEY, { boot: { cmdline: "fresh" } })).manifest));
+    const refused = await call("PUT", `/manifests/${fresh.digest}`, {
+      body: fresh.bytes, headers: { "x-intar-registry-session": session, "content-type": OCI_MANIFEST_MEDIA_TYPE },
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.headers.get("retry-after")).toBe("10");
+    expect(await refused.json()).toMatchObject({ code: "heliopolis_unavailable" });
+    // Settled writers are deleted; an unsettled one would stay as a hold.
+    expect(await env.DB.prepare("SELECT count(*) AS n FROM image_registry_operation_writers").first("n")).toBe(0);
   });
 });

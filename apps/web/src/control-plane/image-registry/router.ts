@@ -43,6 +43,7 @@ import {
 } from "@/lib/image-registry-admission";
 import type { ImageRegistryOperationKind } from "@/db/schema";
 import { jsonResponse } from "./shared";
+import { HeliopolisUnavailable } from "./heliopolis";
 import {
   AGENT_SOURCES_PATH,
   SOURCE_BUNDLES_PATH,
@@ -238,7 +239,14 @@ async function admitted(
 
   let outcome: "ok" | "error" | "unknown" = "unknown";
   try {
-    const response = await run(lease);
+    const response = await run(lease).catch((error: unknown) => {
+      // Heliopolis is asked before anything is written, so this is settled.
+      if (!(error instanceof HeliopolisUnavailable)) throw error;
+      console.error(JSON.stringify({ event: "heliopolis_unavailable", operation, error: error.message }));
+      const refused = jsonResponse({ error: "Heliopolis is unavailable; try again", code: "heliopolis_unavailable" }, 409);
+      refused.headers.set("retry-after", "10");
+      return refused;
+    });
     // A refusal by the handler is settled: these handlers decide before they
     // write. A server error is not settled, because the write may have landed
     // before the failure, so it stays a hold until an operator resolves it.

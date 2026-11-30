@@ -428,35 +428,29 @@ describe("/heliopolis/token", () => {
     return body;
   }
 
-  it("grants a host the digests it is assigned and the whole kino repository", async () => {
-    const query = [
-      "scope=repository:machines:pull", "scope=repository:specs:pull", "scope=repository:kino:pull",
-      `digest=${learner.manifest}`, `digest=${other.manifest}`, `digest=${learnSpec.digest}`,
-    ].join("&");
+  it("grants a host the machine images it is assigned", async () => {
+    const query = ["scope=repository:machines:pull", `digest=${learner.manifest}`, `digest=${other.manifest}`].join("&");
     for (const authorization of [`Bearer ${personalJwt}`, `Basic ${btoa(`personal:${c2("personal")}`)}`]) {
       const body = await claims(await issue(query, authorization));
       expect(body.sub).toBe("host:personal");
       expect(body.budget).toBeUndefined();
       expect(body.access).toEqual([
         { type: "repository", name: "machines", actions: ["pull"], digests: [learner.manifest] },
-        { type: "repository", name: "specs", actions: ["pull"], digests: [learnSpec.digest] },
-        { type: "repository", name: "kino", actions: ["pull"] },
       ]);
     }
+    // Kino artifacts and specs stay in R2, behind /v2.
+    expect((await issue(`scope=repository:specs:pull&digest=${learnSpec.digest}`, `Bearer ${personalJwt}`)).status).toBe(400);
+    expect((await issue("scope=repository:kino:pull", `Bearer ${personalJwt}`)).status).toBe(400);
     // A host never pushes, and a disabled host gets nothing.
     expect((await claims(await issue("scope=repository:machines:pull,push", `Bearer ${personalJwt}`))).access).toEqual([]);
     await env.DB.prepare("UPDATE agent_hosts SET disabled = 1 WHERE id = 'personal'").run();
     expect((await issue(query, `Basic ${btoa(`personal:${c2("personal")}`)}`)).status).toBe(401);
   });
 
-  it("grants push credentials push only, and a pipeline a budget", async () => {
-    const query = "scope=repository:machines:pull,push&scope=repository:kino:push&scope=repository:specs:push";
-    const publish = await claims(await issue(query, "Bearer publish-secret"));
-    expect(publish).toMatchObject({ sub: "publish", access: [
-      { type: "repository", name: "machines", actions: ["push"] },
-      { type: "repository", name: "kino", actions: ["push"] },
-    ] });
-    expect(publish.budget).toBeUndefined();
+  it("grants builders and pipelines push only, and a pipeline a budget", async () => {
+    const query = "scope=repository:machines:pull,push";
+    // The publish token pushes Kino artifacts, which stay in R2.
+    expect((await issue(query, "Bearer publish-secret")).status).toBe(401);
     const builder = await claims(await issue(query, `Bearer ${builderJwt}`));
     expect(builder).toMatchObject({ sub: "builder:builder", access: [{ type: "repository", name: "machines", actions: ["push"] }] });
     await pipelineSession(Date.now() + 600_000);
@@ -488,7 +482,7 @@ describe("/heliopolis/token", () => {
     await env.DB.prepare(`INSERT INTO oauth_access_token (id, token, client_id, session_id, user_id, expires_at, revoked, scopes)
       VALUES ('desktop', ?1, ?2, NULL, 'runner-owner', ?3, NULL, ?4)`)
       .bind(await hashStoredOAuthToken(secret), DESKTOP_OAUTH_CLIENT_ID, soon, JSON.stringify(["offline_access", "local-runs"])).run();
-    const desktop = await claims(await issue(`scope=repository:kino:pull&scope=repository:machines:pull&digest=${learner.manifest}`, `Bearer ${secret}`));
+    const desktop = await claims(await issue(`scope=repository:machines:pull&digest=${learner.manifest}`, `Bearer ${secret}`));
     expect(desktop).toMatchObject({ sub: "user:runner-owner", access: [], exp: Math.floor(soon / 1000) });
     // A builder's enrollment credential over Basic is no push credential.
     expect((await issue("scope=repository:machines:push", `Basic ${btoa(`builder:${c2("builder")}`)}`)).status).toBe(401);

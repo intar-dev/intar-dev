@@ -1,24 +1,22 @@
-import { drizzle } from "drizzle-orm/d1";
-import { sql } from "drizzle-orm";
 import { requireDesktopCaller } from "@/lib/desktop-channel";
 import { readRegistryAuth } from "@/lib/image-registry-admission";
 import { PIPELINE_SESSION_MAX_BYTES, readPipelineSessionToken } from "@/lib/pipeline-upload-sessions";
 import { decodeBase64Url, encodeBase64Url } from "@/lib/base64url";
-import { currentAgentHost } from "./image-access";
 import { JWT_RE, audit, ociError, readGrant, readHostCredential, readLocalRunGrant } from "./oci";
 import { DIGEST_RE } from "./push";
 
 /**
- * `GET /heliopolis/token`: tokens for Heliopolis, the S3 registry
- * (`crates/heliopolis/README.md`, "Token contract"). A client names what it
+ * `GET /heliopolis/token`: tokens for Heliopolis, the S3 registry of machine
+ * images (`crates/heliopolis/README.md`, "Token contract"); Kino artifacts and
+ * specs stay in R2 behind `/v2`. A client names what it
  * is about to do, `scope=repository:<name>:<actions>` with one
  * `digest=sha256:…` per root it reads, and gets what it asked for that its
  * credential allows; whatever is not allowed is left out of the token.
  *
- * - An agent host: `pull` of the machine images and specs it is assigned
- *   (the grant SQL of `/v2`), and of the whole `kino` repository.
- * - The desktop app: `pull` of what the learner's active local run names.
- * - The publish token: `push` to `machines` and `kino`.
+ * - An agent host: `pull` of the machine images it is assigned (the grant
+ *   SQL of `/v2`).
+ * - The desktop app: `pull` of the machine images the learner's active local
+ *   run names.
  * - A builder: `push` to `machines`.
  * - A pipeline: `push` to `machines`, within its session's byte budget.
  */
@@ -27,7 +25,7 @@ export const HELIOPOLIS_TOKEN_PATH = "/heliopolis/token";
 const ISSUER = "https://intar.dev";
 const AUDIENCE = "heliopolis";
 const TTL_SECONDS = 300;
-const REPOSITORIES = ["machines", "kino", "specs"] as const;
+const REPOSITORIES = ["machines"] as const;
 const MAX_SCOPES = 8;
 const MAX_DIGESTS = 64;
 
@@ -38,7 +36,6 @@ type Entry = { type: "repository"; name: Name; actions: string[]; digests?: stri
 type Principal = { notAfter?: number | undefined } & (
   | { kind: "host"; agent: Parameters<typeof readGrant>[1] }
   | { kind: "user"; userId: string }
-  | { kind: "publish" }
   | { kind: "builder"; hostId: string }
   | { kind: "pipeline"; sessionId: string });
 
@@ -61,7 +58,7 @@ export async function handleHeliopolisToken(request: Request, env: Cloudflare.En
     return ociError(400, "DENIED", `at most ${MAX_SCOPES} scopes and ${MAX_DIGESTS} sha256 digests`);
   }
   const requested = parseScopes(scopes);
-  if (!requested) return ociError(400, "DENIED", "a scope is repository:<machines|kino|specs>:<actions>");
+  if (!requested) return ociError(400, "DENIED", "a scope is repository:machines:<actions>");
 
   const principal = await authenticate(request, env);
   if (!principal) {
@@ -122,7 +119,6 @@ async function authenticate(request: Request, env: Cloudflare.Env): Promise<Prin
   const writer = await readRegistryAuth(request, env);
   if (writer.ok) {
     switch (writer.owner.kind) {
-      case "publish_token": return { kind: "publish" };
       case "builder": return { kind: "builder", hostId: writer.owner.id, notAfter: await agentExpiry(request) };
       case "pipeline": {
         const expiresAt = await env.DB.prepare("SELECT expires_at FROM pipeline_upload_sessions WHERE id = ?1")
@@ -149,7 +145,7 @@ async function authenticate(request: Request, env: Cloudflare.Env): Promise<Prin
 }
 
 /** The `exp` of the request's Bearer JWT, already verified. */
-async function agentExpiry(request: Request): Promise<number | undefined> {
+async function agentExpiry(request: Request): Promise<number> {
   const payload = (request.headers.get("authorization") ?? "").slice(7).trim().split(".")[1];
   try {
     const exp = (JSON.parse(new TextDecoder().decode(decodeBase64Url(payload ?? ""))) as { exp?: unknown }).exp;
@@ -167,22 +163,16 @@ async function grant(
   digests: string[],
 ): Promise<Entry | null> {
   const wants = (action: string) => requested.has(action) || requested.has("*");
-  if (principal.kind === "publish" || principal.kind === "builder" || principal.kind === "pipeline") {
-    const pushes = name === "machines" || (name === "kino" && principal.kind === "publish");
-    return pushes && wants("push") ? { type: "repository", name, actions: ["push"] } : null;
+  if (principal.kind === "builder" || principal.kind === "pipeline") {
+    return wants("push") ? { type: "repository", name, actions: ["push"] } : null;
   }
   if (!wants("pull")) return null;
-  if (name === "kino" && principal.kind === "host") {
-    const current = await drizzle(env.DB).get<{ ok: number }>(sql`SELECT 1 AS ok WHERE ${currentAgentHost(principal.agent)}`);
-    return current ? { type: "repository", name, actions: ["pull"] } : null;
-  }
   const granted: string[] = [];
   for (const digest of digests) {
-    const repository = name === "machines" ? { kind: name, image: digest } as const : { kind: name };
-    const manifest = name !== "specs";
+    const repository = { kind: name, image: digest } as const;
     const mediaType = principal.kind === "host"
-      ? await readGrant(env, principal.agent, repository, manifest, digest)
-      : await readLocalRunGrant(env, principal.userId, repository, manifest, digest);
+      ? await readGrant(env, principal.agent, repository, true, digest)
+      : await readLocalRunGrant(env, principal.userId, repository, true, digest);
     if (mediaType !== null) granted.push(digest);
   }
   return granted.length ? { type: "repository", name, actions: ["pull"], digests: granted } : null;
@@ -192,7 +182,6 @@ function subject(principal: Principal): string {
   switch (principal.kind) {
     case "host": return `host:${principal.agent.hostId}`;
     case "user": return `user:${principal.userId}`;
-    case "publish": return "publish";
     case "builder": return `builder:${principal.hostId}`;
     case "pipeline": return `pipeline:${principal.sessionId}`;
   }

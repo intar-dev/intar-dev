@@ -965,7 +965,7 @@ describe("a pipeline recording its image", () => {
       await refusal(await putManifest(image.manifest, token), 409, "blob_unknown");
       for (const pushed of image.blobs) held.set(pushed.digest, pushed.bytes);
       expect((await putManifest(image.manifest, token)).status).toBe(201);
-      // Heliopolis counted the bytes against the token's budget, not the session here.
+      // Its bytes count against its Heliopolis token's budget: the Worker charges nothing.
       expect(await bytesPut()).toBe(0);
       expect((await record(token, image.digest)).status).toBe(201);
       expect(await rows()).toEqual([expect.objectContaining({ imageDigest: image.digest })]);

@@ -35,11 +35,12 @@ import { heliopolisEnabled, heliopolisPushManifest, heliopolisRead } from "./hel
  * records each as its scope's image of that key.
  * The router admits every write as a registry writer.
  *
- * With Heliopolis on (`HELIOPOLIS_URL`), blobs and manifests are pushed
- * there instead. A client then registers each manifest it pushed with the
+ * With Heliopolis on (`HELIOPOLIS_URL`), machine images are pushed there
+ * instead; Kino artifacts stay here. A client then registers each manifest it pushed with the
  * same manifest PUT: it is checked as before and indexed, and the Worker
  * pushes it to Heliopolis again in place of the R2 blob checks and put. Every
- * read below tries Heliopolis first, so recording a result works unchanged.
+ * read of a machine image below tries Heliopolis first, so recording a
+ * result works unchanged.
  */
 
 export const OCI_PREFIX = "oci/sha256/";
@@ -84,7 +85,8 @@ export async function handleBlobHead(
 ): Promise<Response> {
   const auth = await readRegistryAuth(request, env);
   if (!auth.ok) return auth.response;
-  if (heliopolisEnabled(env)) return blobsMoved();
+  // The publish token pushes Kino artifacts, which stay here.
+  if (heliopolisEnabled(env) && auth.owner.kind !== "publish_token") return blobsMoved();
   const object = await env.VM_IMAGE_REGISTRY_BUCKET.head(OCI_PREFIX + hex);
   return new Response(null, {
     status: object ? 200 : 404,
@@ -105,7 +107,7 @@ export async function handleBlobPut(
   if (request.method !== "PUT") return methodNotAllowed("HEAD, PUT");
   const auth = await readRegistryAuth(request, env);
   if (!auth.ok) return auth.response;
-  if (heliopolisEnabled(env)) {
+  if (heliopolisEnabled(env) && auth.owner.kind !== "publish_token") {
     await request.body?.cancel();
     return blobsMoved();
   }
@@ -234,7 +236,7 @@ export async function handleManifestPut(
   const blobs = [...sizes.keys()];
   const bucket = env.VM_IMAGE_REGISTRY_BUCKET;
   const repository = machine ? "machines" : "kino";
-  const heliopolis = heliopolisEnabled(env);
+  const heliopolis = machine && heliopolisEnabled(env);
   for (let start = 0; !heliopolis && start < blobs.length; start += HEAD_BATCH) {
     const batch = blobs.slice(start, start + HEAD_BATCH);
     const objects = await Promise.all(batch.map((digest) => bucket.head(ociObjectKey(digest))));
@@ -275,7 +277,7 @@ export async function handleManifestPut(
   const fenceBinds = fenced ? [lease?.operationId ?? "", now] : [];
   // The push to Heliopolis does what the blob checks do for R2, under its
   // GC lock, and its bytes were counted there against the pusher's budget.
-  if (heliopolis && !(await heliopolisPushManifest(env, repository, digest, bytes, OCI_MANIFEST_MEDIA_TYPE))) {
+  if (heliopolis && !(await heliopolisPushManifest(env, digest, bytes, OCI_MANIFEST_MEDIA_TYPE))) {
     return jsonResponse({
       error: "a blob of the manifest is not pushed to Heliopolis with the size it names", code: "blob_unknown",
     }, 409);
@@ -887,9 +889,11 @@ async function readStoredConfig(
 }
 
 /**
- * A stored manifest or config, parsed. With Heliopolis on it is read there
- * first, and from R2 when Heliopolis lacks it or fails: what was pushed
- * before the cut-over is in R2 until it is copied.
+ * A stored manifest or config, parsed. With Heliopolis on, a machine image's is read there
+ * first, and from R2 when Heliopolis lacks it: what was pushed before the
+ * cut-over is in R2 until it is copied. When Heliopolis fails, R2 still
+ * answers for what it holds, so lab starts read their Kino pin through an
+ * outage; anything else is {@link HeliopolisUnavailable}, never a refusal.
  */
 async function readJsonObject(
   env: Cloudflare.Env,
@@ -897,15 +901,21 @@ async function readJsonObject(
   kind: "manifests" | "blobs",
   repository: "machines" | "kino" = "machines",
 ): Promise<unknown> {
-  if (heliopolisEnabled(env)) {
-    const bytes = await heliopolisRead(env, repository, kind, digest, MAX_MANIFEST_BYTES).catch((error: unknown) => {
+  let failed: unknown = null;
+  if (repository === "machines" && heliopolisEnabled(env)) {
+    try {
+      const bytes = await heliopolisRead(env, kind, digest, MAX_MANIFEST_BYTES);
+      if (bytes) return parseJson(bytes);
+    } catch (error) {
       console.error(JSON.stringify({ event: "heliopolis_read_failed", digest, error: String(error) }));
-      return null;
-    });
-    if (bytes) return parseJson(bytes);
+      failed = error;
+    }
   }
   const object = await env.VM_IMAGE_REGISTRY_BUCKET.get(ociObjectKey(digest));
-  if (!object) return null;
+  if (!object) {
+    if (failed) throw failed;
+    return null;
+  }
   if (object.size > MAX_MANIFEST_BYTES) {
     await object.body.cancel();
     return null;
@@ -950,9 +960,9 @@ function stored(hex: string): Response {
   });
 }
 
-/** With Heliopolis on, blobs are pushed there and never here. */
+/** With Heliopolis on, machine image blobs are pushed there and never here. */
 function blobsMoved(): Response {
-  return jsonResponse({ error: "blobs are pushed to Heliopolis", code: "heliopolis" }, 410);
+  return jsonResponse({ error: "machine image blobs are pushed to Heliopolis", code: "heliopolis" }, 410);
 }
 
 function invalid(error: string): Response {
