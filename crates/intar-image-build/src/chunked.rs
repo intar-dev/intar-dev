@@ -217,7 +217,7 @@ pub(crate) fn scan_image_chunks(
     }
     chunks.sort_by_key(|chunk| chunk.index);
 
-    eprintln!(
+    tracing::info!(
         "[intar-build-metric] phase=chunk_scan elapsed_ms={} raw_bytes={} non_zero_chunks={} path={}",
         started.elapsed().as_millis(),
         virtual_size_bytes,

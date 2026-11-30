@@ -101,6 +101,7 @@ fn target_of(text: &str) -> Result<BuildTarget> {
 }
 
 pub(crate) fn build_command(args: &BuildCommand) -> Result<()> {
+    tracing::info!(target = %args.target, arch = %args.arch, "build: starting");
     // One left by an earlier build into this directory describes that build.
     crate::push_command::BuiltImage::forget(&args.out)?;
     let arch = BuildArch::parse(&args.arch)
@@ -139,6 +140,7 @@ pub(crate) fn build_command(args: &BuildCommand) -> Result<()> {
         output_dir: args.out.clone(),
     })?;
     let image = &output.image;
+    tracing::info!("build: verifying the image as a host would");
     verify_machine_image(&args.out, &image.manifest_digest)?;
     // Written only once every check has passed, the boot included: `push`
     // takes what it names, and nothing says afterwards that it never booted.
@@ -182,7 +184,17 @@ pub(crate) fn build_command(args: &BuildCommand) -> Result<()> {
         config: &config,
         seconds: args.boot_timeout,
     };
+    tracing::info!(
+        timeout_s = args.boot_timeout,
+        "build: booting the image once to run its checks"
+    );
     let booted = boot.run()?;
+    tracing::info!(
+        seconds = booted.seconds,
+        tasks = booted.tasks,
+        passed = booted.passed,
+        "build: boot checks done"
+    );
     println!(
         "boot_s={:.1} boot_accelerator={} boot_cpus={} tasks={} passed={}",
         booted.seconds, booted.accelerator, booted.cpus, booted.tasks, booted.passed

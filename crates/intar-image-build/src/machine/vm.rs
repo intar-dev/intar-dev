@@ -203,9 +203,17 @@ pub(crate) fn build_disk(
     }
     let (mut guest, first) = match restored {
         Some(restored) => restored,
-        None => (vm.cold(base)?, 0),
+        None => {
+            vm.log("cold_boot_start")?;
+            (vm.cold(base)?, 0)
+        }
     };
     for (index, stage) in plan.stages.iter().enumerate().skip(first) {
+        vm.log(&format!(
+            "stage_start={index} of={} name={}",
+            plan.stages.len(),
+            stage.name
+        ))?;
         let started = Instant::now();
         vm.run_stage(&mut guest, index)?;
         vm.log(&format!(
@@ -234,6 +242,7 @@ pub(crate) fn build_disk(
             started.elapsed().as_millis()
         ))?;
     }
+    vm.log("finalize_start")?;
     let started = Instant::now();
     let finalize = finalize_script(&plan.defer);
     vm.guest_run(&mut guest, &as_root(&finalize), "finalize")?;
@@ -241,6 +250,7 @@ pub(crate) fn build_disk(
         "finalize elapsed_ms={}",
         started.elapsed().as_millis()
     ))?;
+    vm.log("repack_start")?;
     let started = Instant::now();
     vm.guest_run(&mut guest, &as_root(&repack_script()), "repack")?;
     vm.log(&format!(
@@ -683,7 +693,7 @@ rm -f {UPLOAD_PATH}
     fn log(&self, message: &str) -> Result<()> {
         let mut file = fs::OpenOptions::new().append(true).open(&self.log)?;
         writeln!(file, "[intar-machine] {message}")?;
-        eprintln!("[intar-machine] {message}");
+        tracing::info!("[intar-machine] {message}");
         Ok(())
     }
 }

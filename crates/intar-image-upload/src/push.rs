@@ -32,7 +32,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use intar_contracts::oci::{Architecture, OCI_MANIFEST_MEDIA_TYPE, OciDigest, OciManifestV1};
@@ -50,6 +50,8 @@ use crate::session::{
 pub const REGISTRY_SESSION_HEADER: &str = SESSION_HEADER;
 /// Blobs in flight at once.
 pub const BLOB_CONCURRENCY: usize = 8;
+const MIB: u64 = 1024 * 1024;
+
 /// Blobs in flight at once to Heliopolis, below the 8 open uploads it allows
 /// a pipeline's budget: a retry may find a dropped upload still open.
 pub const HELIOPOLIS_BLOB_CONCURRENCY: usize = 4;
@@ -188,12 +190,30 @@ impl RegistryPusher {
                     {
                         return Err(Error::HttpStatus { status, body });
                     }
-                    retry_after.unwrap_or_else(|| self.backoff_for(attempt))
+                    let wait = retry_after.unwrap_or_else(|| self.backoff_for(attempt));
+                    tracing::warn!(
+                        %status,
+                        attempt,
+                        of = CALL_ATTEMPTS,
+                        wait_s = wait.as_secs_f64(),
+                        "push: intar /heliopolis/token answered a retryable status; retrying"
+                    );
+                    wait
                 }
                 Err(error) if attempt >= CALL_ATTEMPTS || error.is_builder() => {
                     return Err(Error::Http(error));
                 }
-                Err(_) => self.backoff_for(attempt),
+                Err(error) => {
+                    let wait = self.backoff_for(attempt);
+                    tracing::warn!(
+                        %error,
+                        attempt,
+                        of = CALL_ATTEMPTS,
+                        wait_s = wait.as_secs_f64(),
+                        "push: intar /heliopolis/token did not answer; retrying"
+                    );
+                    wait
+                }
             };
             std::thread::sleep(wait);
             attempt += 1;
@@ -340,17 +360,32 @@ impl RegistryPusher {
             }
             pushed.push((manifest.clone(), bytes));
         }
+        tracing::info!(
+            images = manifests.len(),
+            blobs = digests.len(),
+            "push: starting"
+        );
+        let started = std::time::Instant::now();
         let mut restarts = 0;
         let mut busy_restarts = 0;
         loop {
             let session = match self.open_session() {
                 Err(error) if registry_busy(&error) && busy_restarts < BUSY_RESTARTS => {
                     busy_restarts += 1;
-                    std::thread::sleep(self.busy_wait());
+                    let wait = self.busy_wait();
+                    tracing::warn!(
+                        %error,
+                        restart = busy_restarts,
+                        of = BUSY_RESTARTS,
+                        wait_s = wait.as_secs_f64(),
+                        "push: the registry is busy; waiting to open a session"
+                    );
+                    std::thread::sleep(wait);
                     continue;
                 }
                 opened => opened?,
             };
+            tracing::info!(session = %session.id, "push: upload session open");
             let result = self.push_in(&session, &blobs, &digests, &pushed, result_url, body);
             let beat = session.heartbeat.stop();
             let lost = matches!(beat, Some(BeatFailure::Superseded))
@@ -362,16 +397,35 @@ impl RegistryPusher {
             });
             if lost && result.is_err() && restarts < SESSION_RESTARTS {
                 restarts += 1;
+                tracing::warn!(
+                    session = %session.id,
+                    restart = restarts,
+                    of = SESSION_RESTARTS,
+                    "push: the upload session was lost; starting over in a new one"
+                );
                 continue;
             }
             // Every step is repeatable: a blob that is stored is found by its
             // HEAD, and a recorded result answers the same again.
-            if matches!(&result, Err(error) if registry_busy(error))
+            if let Err(error) = &result
+                && registry_busy(error)
                 && busy_restarts < BUSY_RESTARTS
             {
                 busy_restarts += 1;
-                std::thread::sleep(self.busy_wait());
+                let wait = self.busy_wait();
+                tracing::warn!(
+                    %error,
+                    restart = busy_restarts,
+                    of = BUSY_RESTARTS,
+                    wait_s = wait.as_secs_f64(),
+                    "push: the registry is busy; waiting, then starting over"
+                );
+                std::thread::sleep(wait);
                 continue;
+            }
+            match &result {
+                Ok(_) => tracing::info!(seconds = started.elapsed().as_secs_f64(), "push: done"),
+                Err(error) => tracing::error!(%error, "push: failed"),
             }
             return settle(session.id, result, beat, finish);
         }
@@ -388,6 +442,10 @@ impl RegistryPusher {
     ) -> Result<(OciDigest, String)> {
         self.push_blobs(session, blobs, digests)?;
         for (manifest, bytes) in manifests {
+            tracing::info!(
+                manifest = manifest.as_str(),
+                "push: registering the manifest"
+            );
             let url = self
                 .root
                 .join(&format!("manifests/{}", manifest.as_str()))?;
@@ -403,6 +461,7 @@ impl RegistryPusher {
             .first()
             .map(|(manifest, _)| manifest.clone())
             .ok_or(Error::InvalidConfig("a push names at least one image"))?;
+        tracing::info!("push: recording the result");
         match self.call(session, || {
             Ok(self.client.post(result_url.clone()).json(body))
         }) {
@@ -452,6 +511,9 @@ impl RegistryPusher {
                     && status == StatusCode::GONE
                     && self.heliopolis(None)?.is_some() =>
             {
+                tracing::warn!(
+                    "push: intar moved blobs to Heliopolis meanwhile; sending them there"
+                );
                 self.push_blobs_to(session, blobs, digests, true)
             }
             pushed => pushed,
@@ -472,6 +534,20 @@ impl RegistryPusher {
         } else {
             BLOB_CONCURRENCY
         };
+        let size = |digest: &OciDigest| {
+            std::fs::metadata(blobs.join(digest.hex())).map_or(0, |metadata| metadata.len())
+        };
+        let total_bytes: u64 = digests.iter().map(size).sum();
+        tracing::info!(
+            blobs = digests.len(),
+            mib = total_bytes / MIB,
+            to = if heliopolis { "heliopolis" } else { "intar" },
+            "push: sending blobs"
+        );
+        let started = std::time::Instant::now();
+        let every = (digests.len() / 10).max(1);
+        let done = AtomicUsize::new(0);
+        let done_bytes = AtomicU64::new(0);
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_error = Mutex::new(None);
@@ -488,6 +564,21 @@ impl RegistryPusher {
                         } else {
                             self.push_blob(session, &path, digest)
                         };
+                        if pushed.is_ok() {
+                            let blob = size(digest);
+                            let bytes = done_bytes.fetch_add(blob, Ordering::SeqCst) + blob;
+                            let count = done.fetch_add(1, Ordering::SeqCst) + 1;
+                            if count.is_multiple_of(every) || count == digests.len() {
+                                tracing::info!(
+                                    done = count,
+                                    of = digests.len(),
+                                    mib = bytes / MIB,
+                                    of_mib = total_bytes / MIB,
+                                    seconds = started.elapsed().as_secs_f64(),
+                                    "push: blobs sent"
+                                );
+                            }
+                        }
                         if let Err(error) = pushed {
                             failed.store(true, Ordering::SeqCst);
                             first_error
@@ -585,6 +676,7 @@ impl RegistryPusher {
                 }
                 Ok(response) if response.status() == StatusCode::UNAUTHORIZED && !renewed => {
                     renewed = true;
+                    tracing::info!("push: Heliopolis refused the token; renewing it once");
                     failed = Some(token);
                     continue;
                 }
@@ -597,12 +689,30 @@ impl RegistryPusher {
                     if !retryable || attempt >= CALL_ATTEMPTS {
                         return Err(Error::HttpStatus { status, body });
                     }
-                    retry_after.unwrap_or_else(|| self.backoff_for(attempt))
+                    let wait = retry_after.unwrap_or_else(|| self.backoff_for(attempt));
+                    tracing::warn!(
+                        %status,
+                        attempt,
+                        of = CALL_ATTEMPTS,
+                        wait_s = wait.as_secs_f64(),
+                        "push: Heliopolis answered a retryable status; retrying"
+                    );
+                    wait
                 }
                 Err(error) if attempt >= CALL_ATTEMPTS || error.is_builder() => {
                     return Err(Error::Http(error));
                 }
-                Err(_) => self.backoff_for(attempt),
+                Err(error) => {
+                    let wait = self.backoff_for(attempt);
+                    tracing::warn!(
+                        %error,
+                        attempt,
+                        of = CALL_ATTEMPTS,
+                        wait_s = wait.as_secs_f64(),
+                        "push: Heliopolis did not answer; retrying"
+                    );
+                    wait
+                }
             };
             std::thread::sleep(wait);
             attempt += 1;
@@ -648,12 +758,30 @@ impl RegistryPusher {
                     if !retryable || attempt >= CALL_ATTEMPTS {
                         return Err(Error::HttpStatus { status, body });
                     }
-                    retry_after.unwrap_or_else(|| self.backoff_for(attempt))
+                    let wait = retry_after.unwrap_or_else(|| self.backoff_for(attempt));
+                    tracing::warn!(
+                        %status,
+                        attempt,
+                        of = CALL_ATTEMPTS,
+                        wait_s = wait.as_secs_f64(),
+                        "push: intar answered a retryable status; retrying"
+                    );
+                    wait
                 }
                 Err(error) if attempt >= CALL_ATTEMPTS || error.is_builder() => {
                     return Err(Error::Http(error));
                 }
-                Err(_) => self.backoff_for(attempt),
+                Err(error) => {
+                    let wait = self.backoff_for(attempt);
+                    tracing::warn!(
+                        %error,
+                        attempt,
+                        of = CALL_ATTEMPTS,
+                        wait_s = wait.as_secs_f64(),
+                        "push: intar did not answer; retrying"
+                    );
+                    wait
+                }
             };
             std::thread::sleep(wait);
             attempt += 1;

@@ -85,9 +85,16 @@ pub fn build_machine_image(request: &MachineBuildRequest) -> Result<MachineBuild
         request.expected_key.as_ref(),
     )?;
     let arch = build_arch(&request.config)?;
+    tracing::info!(
+        build_key = plan.build_key.as_str(),
+        arch = arch.debian(),
+        stages = plan.stages.len(),
+        "machine build: preparing the platform base"
+    );
     let started = Instant::now();
     let base = ensure_platform_base(&request.config)?;
     let base_seconds = started.elapsed().as_secs_f64();
+    tracing::info!(seconds = base_seconds, "machine build: platform base ready");
     let work_root = &request.config.work_root;
     fs::create_dir_all(work_root)?;
     let log_path = machine_build_log_path(work_root, &plan.build_key);
@@ -98,6 +105,10 @@ pub fn build_machine_image(request: &MachineBuildRequest) -> Result<MachineBuild
     fs::create_dir_all(&request.output_dir)?;
     let raw = vm::build_disk(&plan, &request.config, &base, work.path(), &log_path, None)?;
     let build_seconds = started.elapsed().as_secs_f64();
+    tracing::info!(
+        seconds = build_seconds,
+        "machine build: disk built; writing the image"
+    );
     let started = Instant::now();
     let image = write_machine_image(
         &raw,
@@ -107,12 +118,18 @@ pub fn build_machine_image(request: &MachineBuildRequest) -> Result<MachineBuild
         arch,
         &request.output_dir,
     )?;
+    let output_seconds = started.elapsed().as_secs_f64();
+    tracing::info!(
+        seconds = output_seconds,
+        manifest = image.manifest_digest.as_str(),
+        "machine build: image written"
+    );
     Ok(MachineBuildOutput {
         plan,
         image,
         log_path,
         base_seconds,
         build_seconds,
-        output_seconds: started.elapsed().as_secs_f64(),
+        output_seconds,
     })
 }
