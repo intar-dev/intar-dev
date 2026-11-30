@@ -45,14 +45,14 @@
     // version 2, which builds and pushes a repository's images; 635a4d71 is
     // version 2 with a job for each image; 594dd143 is version 2 with an
     // amd64 and then an arm64 job for each image; 4eeb3200 also builds a
-    // Talos cluster's images as one set, and the source card names it. It
-    // has no tag yet, and the ones before it stay for a caller that still
-    // pins one.
-    "SCENARIO_PUBLISH_WORKFLOW_SHAS": "6c83304d76405e8297933e3e6c24044eca19fd75 a73e571caccc35b499fa11e021f4ac6a9546b647 b72793b3d9a51c81b339de8511cd98a00b5c68e4 635a4d711df45f12e7038cb2119d0d1d37089372 594dd143c4f586d106578a0ccb6c2a034b1a30d2 4eeb320034a0e0cc06a0c2847a0de5265d0bc66e",
+    // Talos cluster's images as one set, and the source card names it;
+    // ced70f6a also builds `parallel` images at once. Neither has a tag yet,
+    // and the ones before them stay for a caller that still pins one.
+    "SCENARIO_PUBLISH_WORKFLOW_SHAS": "6c83304d76405e8297933e3e6c24044eca19fd75 a73e571caccc35b499fa11e021f4ac6a9546b647 b72793b3d9a51c81b339de8511cd98a00b5c68e4 635a4d711df45f12e7038cb2119d0d1d37089372 594dd143c4f586d106578a0ccb6c2a034b1a30d2 4eeb320034a0e0cc06a0c2847a0de5265d0bc66e ced70f6a1305a29be1c211c30e07a26ff16a35b0",
     // The commits of SCENARIO_PUBLISH_WORKFLOW_SHAS whose image jobs build and
     // push a Talos cluster as one set, separated by commas or whitespace.
     // Empty: a bundle with a cluster is refused at upload.
-    "SCENARIO_CLUSTER_WORKFLOW_SHAS": "4eeb320034a0e0cc06a0c2847a0de5265d0bc66e",
+    "SCENARIO_CLUSTER_WORKFLOW_SHAS": "4eeb320034a0e0cc06a0c2847a0de5265d0bc66e ced70f6a1305a29be1c211c30e07a26ff16a35b0",
     // Public run shares keep their terminal logs next to the run recordings.
     // Local workerd has no jurisdictions, so local configs leave this unset.
     "RUN_SHARE_JURISDICTION": "eu",
