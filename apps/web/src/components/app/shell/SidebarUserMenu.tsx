@@ -4,6 +4,8 @@ import {
   Laptop2,
   LogOut,
   Moon,
+  Scale,
+  Shield,
   Sun,
   User as UserIcon,
 } from "lucide-react";
@@ -89,6 +91,14 @@ export function SidebarUserMenu() {
             <DropdownMenuItem render={<Link to="/profile" />}>
               <UserIcon className="size-4" />
               Profile
+            </DropdownMenuItem>
+            <DropdownMenuItem render={<Link to="/imprint" />}>
+              <Scale className="size-4" />
+              Legal notice
+            </DropdownMenuItem>
+            <DropdownMenuItem render={<Link to="/privacy" />}>
+              <Shield className="size-4" />
+              Privacy
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>

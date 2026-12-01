@@ -101,6 +101,22 @@ const desktopAppRoute = createRoute({
   ),
 });
 
+const imprintRoute = createRoute({
+  getParentRoute: () => marketingLayoutRoute,
+  path: "imprint",
+  head: () => routeHead("Legal notice", "Legal notice (Impressum) for intar.dev."),
+  pendingComponent: FullPageRoutePending,
+  component: lazyRouteComponent(() => import("./pages/public/Legal"), "Imprint"),
+});
+
+const privacyRoute = createRoute({
+  getParentRoute: () => marketingLayoutRoute,
+  path: "privacy",
+  head: () => routeHead("Privacy policy", "How intar.dev processes personal data."),
+  pendingComponent: FullPageRoutePending,
+  component: lazyRouteComponent(() => import("./pages/public/Legal"), "Privacy"),
+});
+
 const oauthConsentRoute = createRoute({
   getParentRoute: () => marketingLayoutRoute,
   path: "oauth/consent",
@@ -507,6 +523,8 @@ const routeTree = rootRoute.addChildren([
     publicCatalogRoute,
     publicCourseRoute,
     desktopAppRoute,
+    imprintRoute,
+    privacyRoute,
     oauthConsentRoute,
     organizationSignInRoute,
     organizationDirectSignInRoute,

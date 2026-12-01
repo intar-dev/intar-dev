@@ -125,6 +125,12 @@ export function PublicFooter({ className }: { className?: string }) {
         <a href="mailto:hello@intar.dev" className={footerLinkClassName}>
           Sponsorships
         </a>
+        <Link to="/imprint" className={footerLinkClassName}>
+          Legal notice
+        </Link>
+        <Link to="/privacy" className={footerLinkClassName}>
+          Privacy
+        </Link>
       </div>
     </footer>
   );
