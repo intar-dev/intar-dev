@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
 use intar_image_build::tools::{
     BUILDKIT_ARCHIVE_SHA256, BUILDKIT_IMAGE, BUILDKIT_MAX_USED_BYTES, BUILDKIT_VERSION,
@@ -316,11 +316,23 @@ fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<()> {
             .timeout(DOWNLOAD_TIMEOUT)
             .build()?
             .get(url)
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)?;
+            .send()?;
+        // Not error_for_status: it lets through any status outside 4xx and
+        // 5xx, such as the 618 some runners' networks answer with, and the
+        // error page would be kept as the download.
+        ensure!(
+            response.status().is_success(),
+            "{url} answered {}",
+            response.status()
+        );
         let mut file = std::fs::File::create(&part)
             .with_context(|| format!("failed to create {}", part.display()))?;
-        response.copy_to(&mut file)?;
+        let bytes = response.copy_to(&mut file)?;
+        let actual = sha256_file_hex(&part)?;
+        ensure!(
+            actual == sha256,
+            "{url} has the SHA-256 {actual} ({bytes} bytes), not the pinned {sha256}"
+        );
         Ok(())
     };
     let mut tries = 0;
@@ -332,13 +344,8 @@ fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<()> {
                 let _ = std::fs::remove_file(&part);
                 return Err(error.context(format!("failed to download {url}")));
             }
-            Err(_) => std::thread::sleep(Duration::from_secs(2)),
+            Err(_) => std::thread::sleep(Duration::from_secs(10)),
         }
-    }
-    let actual = sha256_file_hex(&part)?;
-    if actual != sha256 {
-        let _ = std::fs::remove_file(&part);
-        bail!("{url} has the SHA-256 {actual}, not the pinned {sha256}");
     }
     std::fs::rename(&part, dest).with_context(|| format!("failed to write {}", dest.display()))
 }
@@ -491,4 +498,48 @@ fn start_once(qemu: &str, machine: &str) -> Option<String> {
             String::from_utf8_lossy(&output.stderr).trim()
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+
+    /// Serves one response with `status` and `body` on a local port.
+    fn serve_once(status: &'static str, body: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{address}/kino.tar.gz")
+    }
+
+    #[test]
+    fn fetch_refuses_a_status_outside_2xx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("kino.tar.gz");
+        let url = serve_once("618 Unknown", "an error page");
+        let error = super::fetch(&url, &"0".repeat(64), &dest).expect_err("618 is no download");
+        assert!(format!("{error:#}").contains("618"), "{error:#}");
+        assert!(!dest.exists() && !dest.with_extension("part").exists());
+    }
+
+    #[test]
+    fn fetch_keeps_a_download_with_the_pinned_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("kino.tar.gz");
+        let url = serve_once("200 OK", "kino");
+        // SHA-256 of "kino".
+        let pinned = "ddcd2b747d1b6983fa3314509013b8c20ba4bb250e31d511ea6c342dd898fc2f";
+        super::fetch(&url, pinned, &dest).expect("the pinned download");
+        assert_eq!(std::fs::read(&dest).expect("kept"), b"kino");
+    }
 }

@@ -109,7 +109,7 @@ jobs:
           esac
 
           # The CLI and the Kino Intar names now.
-          curl --fail --silent --show-error --retry 20 --retry-delay 60 \
+          curl --fail --silent --show-error --retry 20 --retry-delay 60 --retry-all-errors \
             --output "${work}/descriptor.json" "${INTAR_ORIGIN}/registry/v1/sources/compiler"
           cli_version="$(jq -r '.cli_version' "${work}/descriptor.json")"
           cli_sha256="$(jq -r --arg host "linux_${native}" '.sha256[$host] // empty' "${work}/descriptor.json")"
@@ -146,7 +146,7 @@ jobs:
             exit 1
           fi
           archive="${work}/intar-image-cli_${cli_version}_linux_${native}.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 --output "${archive}" \
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output "${archive}" \
             "https://github.com/intar-dev/intar-dev/releases/download/image-cli%2Fv${cli_version}/${archive##*/}"
           echo "${cli_sha256}  ${archive}" | sha256sum --check --strict
           tar -xzf "${archive}" -C "${work}/cli"
