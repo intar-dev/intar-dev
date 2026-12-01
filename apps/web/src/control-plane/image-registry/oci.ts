@@ -310,7 +310,15 @@ const LOCAL_RUN_VMS_SQL = `local_vms AS MATERIALIZED (
        AND execution.user_id = run.user_id AND execution.state IN ('provisioning', 'ready')
        AND execution.ended_at IS NULL AND execution.archive_requested_at IS NULL
        AND ${activeAccountSql("owner")}
-       AND ${currentScenarioRunContentAccessCondition()})`;
+       AND ${currentScenarioRunContentAccessCondition()}
+    UNION ALL
+    -- A workshop the learner prepares as an admin of the organization (#584).
+    SELECT held.image_digest, held.spec_digest, held.kino_digest FROM workshop_grants held
+      JOIN user holder ON holder.id = held.user_id
+      JOIN member admin ON admin.organization_id = held.organization_id AND admin.user_id = held.user_id
+     WHERE held.user_id = ?1 AND held.expires_at > cast(unixepoch('subsecond') * 1000 AS integer)
+       AND admin.role IN ('owner', 'admin')
+       AND ${activeAccountSql("holder")})`;
 
 /**
  * The token's host (?1, generation ?3), still enrolled as a current agent,
