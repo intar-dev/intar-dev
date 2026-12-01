@@ -33,7 +33,7 @@ sends its IP address, the address of the page, the time, and the browser's user
 agent. Cloudflare needs these to deliver the page and to defend the site against
 attacks. Our server logs and traces leave query strings out and go to
 Grafana Labs (USA, data kept in Grafana Cloud's European region), where we
-use them to find faults. Logs are deleted after 30 days at the latest.
+use them to find faults. Logs and traces are deleted after 14 days.
 
 Legal basis: Art. 6 (1) (f) GDPR. Our legitimate interest is a secure site that
 works.
@@ -44,8 +44,8 @@ On intar.dev the page reports errors, load times and how long a scenario takes
 to start to Grafana Labs. Before anything is sent, the page removes query
 strings, user names and any other values from addresses, and the text of error
 messages. A random session ID is kept in your browser's session storage and
-deleted when you close the tab. Nothing is used for advertising or to follow
-you across sites.
+deleted when you close the tab. Reports are deleted after 14 days. Nothing is
+used for advertising or to follow you across sites.
 
 Legal basis: Art. 6 (1) (f) GDPR and § 25 (2) No. 2 TDDDG. Our legitimate
 interest is finding and fixing faults. Blocking the requests to
