@@ -4574,6 +4574,7 @@ dependencies = [
 name = "jumper"
 version = "0.6.3"
 dependencies = [
+ "abydos",
  "alacritty_terminal",
  "anyhow",
  "apple-native-keyring-store",

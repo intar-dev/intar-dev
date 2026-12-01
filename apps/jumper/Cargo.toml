@@ -9,6 +9,8 @@ rust-version.workspace = true
 description = "The intar desktop app: run labs on your own computer."
 
 [dependencies]
+# Workshop mode: the host's server, the six-word invite and pinned TLS.
+abydos = { path = "../../crates/abydos" }
 anyhow.workspace = true
 # Terminal emulation for the run's terminal; the app draws the grid itself.
 alacritty_terminal.workspace = true

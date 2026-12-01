@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::local::Local;
 use crate::secrets::Keychain;
-use crate::state::{Command, Event, History, Learn, MachineStatus};
+use crate::state::{Command, Event, History, Learn, MachineStatus, WorkshopCall};
 use crate::terminal::{self, Size};
 use crate::update::{self, Offer};
 
@@ -45,6 +45,13 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                 let http = reqwest::Client::new();
                 let keychain = Keychain::new(&base);
                 let mut channel: Option<Arc<Subspace>> = None;
+                // While attending a workshop, `channel` is the host's and the app's
+                // own sign-in waits here, untouched: never written to the keychain
+                // as the host's, and never cleared by the host ending it.
+                let mut set_aside: Option<Option<Arc<Subspace>>> = None;
+                // The workshop this app serves; dropping it stops the server.
+                let mut hosting: Option<crate::workshop::Hosting> = None;
+                let mut roster_at = std::time::Instant::now();
                 // What the keychain holds, to write only when a call changed the tokens.
                 let mut stored: Option<Tokens> = None;
                 let mut local = Local::new();
@@ -61,6 +68,15 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                             None => break,
                         },
                         _ = tick.tick() => {
+                            if let Some(served) = &hosting
+                                && roster_at.elapsed() >= Duration::from_secs(1)
+                            {
+                                roster_at = std::time::Instant::now();
+                                let rows = crate::workshop::roster(&served.workshop.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                                if outbox.send(Event::Roster(rows)).is_err() {
+                                    break;
+                                }
+                            }
                             let polled = local.poll();
                             if let Some((machine, target)) = polled.terminal {
                                 // The window fits the grid to its size at its first paint.
@@ -96,10 +112,14 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     Err(Error::SignedOut) => Some(Event::SignedOut),
                                     Err(_) => None,
                                 };
-                                if let Some(event) = closed {
+                                if let Some(mut event) = closed {
                                     local.stop().await;
                                     if matches!(event, Event::SignedOut) {
                                         channel = None;
+                                        if let Some(own) = set_aside.take() {
+                                            channel = own;
+                                            event = Event::LeftWorkshop(Some("The workshop's host ended your place in it.".to_owned()));
+                                        }
                                     }
                                     if outbox.send(event).is_err() {
                                         break;
@@ -113,7 +133,8 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     // learner ends has its sessions sent to intar first: intar takes
                     // none for a run that is over.
                     let mut unsaved = None;
-                    if let (Command::EndRun { run_id }, Some(channel)) = (&command, &channel)
+                    // A workshop keeps no recordings: its runs are ended, not saved.
+                    if let (Command::EndRun { run_id }, Some(channel), None) = (&command, &channel, &set_aside)
                         && local.runs(run_id)
                     {
                         let _ = outbox.send(Event::Machine(MachineStatus::Saving));
@@ -122,7 +143,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     if matches!(command, Command::EndRun { .. } | Command::SignOut) {
                         local.stop().await;
                     }
-                    let event = match command {
+                    let mut event = match command {
                         Command::Restore => match keychain.load() {
                             Ok(Some(tokens)) => {
                                 stored = Some(tokens.clone());
@@ -171,6 +192,64 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         },
                         Command::ReadRun { run_id } => run_event(&channel, async |channel| channel.run(&run_id).await).await,
                         Command::EndRun { run_id } => run_event(&channel, async |channel| channel.end_run(&run_id).await).await,
+                        Command::Workshop(call) => match call {
+                            WorkshopCall::Host { organization_id, course_id } => match (&channel, &set_aside) {
+                                (None, _) => Event::SignedOut,
+                                (Some(_), Some(_)) => Event::Failed("Leave the workshop you attend before you host one.".to_owned()),
+                                (Some(intar), None) => {
+                                    let preparing = |done, total| {
+                                        let _ = outbox.send(Event::WorkshopPreparing { done, total });
+                                    };
+                                    // ponytail: preparing holds the engine until the images are
+                                    // here; move it beside the loop, as a machine's start is, if
+                                    // hosts want to do anything else meanwhile.
+                                    match crate::workshop::prepare(intar, &organization_id, &course_id, &preparing).await {
+                                        Ok(bundle) => {
+                                            let course = bundle.course.title.clone();
+                                            hosting = None;
+                                            match crate::workshop::host(bundle) {
+                                                Ok(served) => {
+                                                    let event = Event::Hosting {
+                                                        course,
+                                                        code: served.code.clone(),
+                                                        address: served.address.to_string(),
+                                                    };
+                                                    hosting = Some(served);
+                                                    event
+                                                }
+                                                Err(error) => Event::Failed(format!("The workshop could not be served on this network: {error}")),
+                                            }
+                                        }
+                                        Err(reason) => Event::Failed(reason),
+                                    }
+                                }
+                            },
+                            WorkshopCall::StopHosting => {
+                                hosting = None;
+                                Event::HostingStopped
+                            }
+                            WorkshopCall::Join { code, name, address } if hosting.is_none() => {
+                                match crate::workshop::join(&code, &name, address.as_deref()).await {
+                                    Ok((joined, host)) => {
+                                        local.stop().await;
+                                        if set_aside.is_none() {
+                                            set_aside = Some(channel.take());
+                                        }
+                                        channel = Some(Arc::new(joined));
+                                        Event::Joined { host }
+                                    }
+                                    Err(reason) => Event::Failed(reason),
+                                }
+                            }
+                            WorkshopCall::Join { .. } => Event::Failed("Stop hosting before you join a workshop.".to_owned()),
+                            WorkshopCall::Leave => {
+                                local.stop().await;
+                                if let Some(own) = set_aside.take() {
+                                    channel = own;
+                                }
+                                Event::LeftWorkshop(None)
+                            }
+                        },
                         // A check that fails offers nothing; the next launch asks again.
                         Command::CheckUpdate => {
                             offer = subspace::app_release(&http, &base)
@@ -208,6 +287,11 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     if matches!(event, Event::SignedOut) {
                         channel = None;
                         local.stop().await;
+                        // The host ended the workshop's sign-in, not the app's own.
+                        if let Some(own) = set_aside.take() {
+                            channel = own;
+                            event = Event::LeftWorkshop(Some("The workshop's host ended your place in it.".to_owned()));
+                        }
                     }
                     // An active run gets its machine; a run intar closed loses it.
                     let boot = match (&event, &channel) {
@@ -218,11 +302,11 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         (Event::Run(run), Some(channel)) if !local.runs(&run.run_id) => Some((run.clone(), channel.clone())),
                         _ => None,
                     };
-                    let current = match &channel {
+                    let current = match if set_aside.is_some() { &None } else { &channel } {
                         Some(channel) => Some(channel.tokens().await),
                         None => None,
                     };
-                    if current != stored {
+                    if current != stored && set_aside.is_none() {
                         let written = match &current {
                             Some(tokens) => keychain.save(tokens),
                             None => keychain.clear(),

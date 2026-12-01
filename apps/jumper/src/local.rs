@@ -93,7 +93,7 @@ impl Local {
         // progress starts over per image; sum them if learners mind.
         for machine in &run.machines {
             if let Err(reason) =
-                crate::pull::pull(&channel, &Cache::new(&cache), machine, downloaded).await
+                crate::pull::pull(&channel, &Cache::new(&cache), machine, false, downloaded).await
             {
                 return MachineStatus::Failed(reason);
             }

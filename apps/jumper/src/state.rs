@@ -8,6 +8,7 @@ use subspace::contract::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::terminal::Terminal;
+pub use crate::workshop::RosterRow;
 
 /// What the UI asks of the engine.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +37,26 @@ pub enum Command {
     /// A call about runs that are over, as the website's runs page and recap
     /// show them; it never touches the machine either.
     History(History),
+    /// Hosting or joining a workshop on the local network.
+    Workshop(WorkshopCall),
+}
+
+/// Workshop mode (#584).
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkshopCall {
+    /// Prepare one of an organization's courses and serve it.
+    Host {
+        organization_id: String,
+        course_id: String,
+    },
+    StopHosting,
+    /// Join with the six-word code, at `address` or wherever a host answers.
+    Join {
+        code: String,
+        name: String,
+        address: Option<String>,
+    },
+    Leave,
 }
 
 /// The learner's runs, an ended run's recap and its replay.
@@ -116,6 +137,26 @@ pub enum Event {
     /// The new app is in place and starting: this one quits.
     Restart,
     Failed(String),
+    /// The host's preparation: `done` of `total` bytes of the image on its way.
+    WorkshopPreparing {
+        done: u64,
+        total: u64,
+    },
+    /// The workshop is served: the code to share, and where.
+    Hosting {
+        course: String,
+        code: String,
+        address: String,
+    },
+    /// Who joined the hosted workshop, and how far they are.
+    Roster(Vec<RosterRow>),
+    HostingStopped,
+    /// This app attends the workshop at `host`; what follows is the host's.
+    Joined {
+        host: String,
+    },
+    /// Back to the app's own sign-in, with why when the host ended it.
+    LeftWorkshop(Option<String>),
 }
 
 /// The run's machine on this computer, from its start to what its lab reports.
@@ -185,6 +226,10 @@ pub enum Screen {
     History,
     /// An ended run's recap, by its id.
     Recap(String),
+    /// Choosing a course to host, preparing it, and its roster.
+    Host,
+    /// Entering a workshop's code.
+    Join,
 }
 
 #[derive(Debug, Default)]
@@ -218,6 +263,20 @@ pub struct State {
     pub replay: Option<String>,
     /// The screen a run was opened from, to return to when the server refuses.
     opened_from: Option<Screen>,
+    /// The workshop this app hosts, once it is served.
+    pub hosting: Option<HostingView>,
+    /// The host's preparation, while it downloads: done and total bytes.
+    pub preparing: Option<(u64, u64)>,
+    pub roster: Vec<RosterRow>,
+    /// The host this app attends a workshop at.
+    pub attending: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostingView {
+    pub course: String,
+    pub code: String,
+    pub address: String,
 }
 
 /// The runs page's groups, as the website's runs page has them.
@@ -289,6 +348,8 @@ impl State {
                 | Event::Update(_)
                 | Event::UpdateFailed(_)
                 | Event::Restart
+                | Event::WorkshopPreparing { .. }
+                | Event::Roster(_)
         ) {
             self.error = None;
         }
@@ -378,6 +439,46 @@ impl State {
             }
             // The window quits; nothing of its state matters any more.
             Event::Restart => {}
+            Event::WorkshopPreparing { done, total } => self.preparing = Some((done, total)),
+            Event::Hosting {
+                course,
+                code,
+                address,
+            } => {
+                self.preparing = None;
+                self.hosting = Some(HostingView {
+                    course,
+                    code,
+                    address,
+                });
+                self.screen = Screen::Host;
+            }
+            Event::Roster(rows) => self.roster = rows,
+            Event::HostingStopped => {
+                self.hosting = None;
+                self.preparing = None;
+                self.roster.clear();
+                if self.screen == Screen::Host {
+                    self.screen = Screen::Catalog;
+                }
+            }
+            Event::Joined { host } => {
+                self.attending = Some(host);
+                self.catalog.clear();
+                self.history = None;
+                self.screen = Screen::Loading;
+                return Some(Command::LoadCatalog);
+            }
+            Event::LeftWorkshop(reason) => {
+                self.attending = None;
+                self.machine = None;
+                self.stage = 0;
+                self.catalog.clear();
+                self.error = reason;
+                // The app's own sign-in, if there is one, comes back.
+                self.screen = Screen::Loading;
+                return Some(Command::LoadCatalog);
+            }
             Event::Machine(status) => {
                 self.stage = match status {
                     MachineStatus::Starting => 0,
@@ -390,6 +491,8 @@ impl State {
             }
             Event::Failed(message) => {
                 self.error = Some(message);
+                // Only a preparation fails while one runs: the engine waits on it.
+                self.preparing = None;
                 self.screen = match std::mem::take(&mut self.screen) {
                     // A failed sign-in or first load has nothing to show: start over.
                     Screen::Starting | Screen::SigningIn(_) | Screen::Loading => Screen::SignedOut,
@@ -473,6 +576,25 @@ impl State {
     }
 
     /// Shows the learner's runs; the command reloads them.
+    /// Hosts the course the catalog shows as a workshop, or shows the one
+    /// hosted already. Only an organization's own course can be hosted.
+    pub fn host_course(&mut self) -> Option<Command> {
+        self.error = None;
+        if self.hosting.is_some() || self.preparing.is_some() {
+            self.screen = Screen::Host;
+            return None;
+        }
+        let course = self.catalog.get(self.course)?;
+        let organization_id = course.organization_id.clone()?;
+        let course_id = course.course_id.clone();
+        self.preparing = Some((0, 0));
+        self.screen = Screen::Host;
+        Some(Command::Workshop(WorkshopCall::Host {
+            organization_id,
+            course_id,
+        }))
+    }
+
     pub fn open_history(&mut self) -> Command {
         self.error = None;
         self.screen = Screen::History;
@@ -952,5 +1074,82 @@ mod tests {
         );
         state.apply(Event::Failed("gone".into()));
         assert_eq!(state.screen, Screen::History);
+    }
+
+    #[test]
+    fn a_host_prepares_serves_and_stops() {
+        let mut state = State {
+            catalog: vec![course(vec![])],
+            screen: Screen::Catalog,
+            ..State::default()
+        };
+        assert_eq!(
+            state.host_course(),
+            Some(Command::Workshop(WorkshopCall::Host {
+                organization_id: "org-1".into(),
+                course_id: "c".into(),
+            }))
+        );
+        assert_eq!(
+            (state.screen.clone(), state.preparing),
+            (Screen::Host, Some((0, 0)))
+        );
+        // Progress keeps no error away; a failed preparation ends it.
+        state.apply(Event::WorkshopPreparing { done: 5, total: 10 });
+        state.apply(Event::Failed("refused".into()));
+        assert_eq!(
+            (state.preparing, state.error.as_deref()),
+            (None, Some("refused"))
+        );
+        assert!(state.host_course().is_some());
+        state.apply(Event::Hosting {
+            course: "Web".into(),
+            code: "a b c d e f".into(),
+            address: "10.0.0.2:4000".into(),
+        });
+        assert_eq!(state.preparing, None);
+        assert_eq!(
+            state.hosting.as_ref().map(|hosting| hosting.code.as_str()),
+            Some("a b c d e f")
+        );
+        // Asked again, the served workshop is shown, not prepared twice.
+        state.screen = Screen::Catalog;
+        assert_eq!(state.host_course(), None);
+        assert_eq!(state.screen, Screen::Host);
+        state.apply(Event::HostingStopped);
+        assert_eq!(
+            (state.hosting.clone(), state.screen.clone()),
+            (None, Screen::Catalog)
+        );
+        // A course of no organization cannot be hosted.
+        state.catalog[0].organization_id = None;
+        assert_eq!(state.host_course(), None);
+    }
+
+    #[test]
+    fn an_attendee_joins_and_is_sent_home() {
+        let mut state = State {
+            catalog: vec![course(vec![])],
+            screen: Screen::Join,
+            ..State::default()
+        };
+        assert_eq!(
+            state.apply(Event::Joined {
+                host: "10.0.0.2:4000".into()
+            }),
+            Some(Command::LoadCatalog)
+        );
+        assert_eq!(
+            (state.attending.as_deref(), state.catalog.len()),
+            (Some("10.0.0.2:4000"), 0)
+        );
+        assert_eq!(
+            state.apply(Event::LeftWorkshop(Some("ended".into()))),
+            Some(Command::LoadCatalog)
+        );
+        assert_eq!(
+            (state.attending.clone(), state.error.as_deref()),
+            (None, Some("ended"))
+        );
     }
 }
