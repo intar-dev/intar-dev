@@ -82,6 +82,8 @@ export interface OciSweepOptions {
   /** Such batches per pass. */
   manifestBatches?: number;
   leaseMs?: number;
+  /** The first wait before a failed lease release is tried again; later waits grow by it. */
+  finishRetryMs?: number;
 }
 
 const DEFAULTS: Required<OciSweepOptions> = {
@@ -93,7 +95,10 @@ const DEFAULTS: Required<OciSweepOptions> = {
   manifestBatch: 20,
   manifestBatches: 50,
   leaseMs: 5 * 60 * 1000,
+  finishRetryMs: 1000,
 };
+/** Tries to release a lease. */
+const FINISH_TRIES = 4;
 const FAULT_SAMPLE = 20;
 const UNROOTED_COUNT_LIMIT = 1000;
 const KEY_SAMPLE = 50;
@@ -347,7 +352,7 @@ export async function runOciSweep(
     }
     if (report.error) {
       report.resumeRequired = true;
-      await finishRegistrySweep(admission, { sweepToken, outcome: "failed", error: report.error });
+      await finishSweep(admission, settings.finishRetryMs, { sweepToken, outcome: "failed", error: report.error });
       return report;
     }
 
@@ -360,7 +365,7 @@ export async function runOciSweep(
     if (!planned || report.faults.length) {
       report.error = "the mark stopped the sweep: " + describeFaults(report.faults);
       report.resumeRequired = true;
-      await finishRegistrySweep(admission, { sweepToken, outcome: "failed", error: report.error });
+      await finishSweep(admission, settings.finishRetryMs, { sweepToken, outcome: "failed", error: report.error });
       return report;
     }
 
@@ -382,7 +387,7 @@ export async function runOciSweep(
         sweepToken,
         detail: { start_after: report.startAfter, next_start_after: report.nextStartAfter, removed_manifests: report.removedManifests },
       });
-      await finishRegistrySweep(admission, {
+      await finishSweep(admission, settings.finishRetryMs, {
         sweepToken,
         outcome: report.error ? "failed" : "completed",
         error: report.error,
@@ -420,7 +425,7 @@ export async function runOciSweep(
       counters: { scannedObjects: report.listedObjects, deletedObjects: report.deletedObjects, bytesReclaimed: report.deletedBytes },
       detail: { start_after: report.startAfter, next_start_after: report.nextStartAfter, deleted_revisions: report.deletedRevisions },
     });
-    await finishRegistrySweep(admission, {
+    await finishSweep(admission, settings.finishRetryMs, {
       sweepToken,
       outcome: report.error ? "failed" : "completed",
       error: report.error,
@@ -430,8 +435,29 @@ export async function runOciSweep(
     report.error = describe(error);
     report.resumeRequired = true;
     report.completed = false;
-    await finishRegistrySweep(admission, { sweepToken, outcome: "failed", error: report.error });
+    await finishSweep(admission, settings.finishRetryMs, { sweepToken, outcome: "failed", error: report.error });
     return report;
+  }
+}
+
+/**
+ * Releases the lease. A gate left held refuses every push until an operator
+ * resolves it, so a D1 error here is tried again: on 2026-12-01 one pass lost
+ * both its manifest batch and its release to D1 within a second.
+ */
+async function finishSweep(
+  admission: Parameters<typeof finishRegistrySweep>[0],
+  retryMs: number,
+  input: Parameters<typeof finishRegistrySweep>[1],
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await finishRegistrySweep(admission, input);
+      return;
+    } catch (error) {
+      if (attempt >= FINISH_TRIES) throw error;
+      await new Promise((resolve) => setTimeout(resolve, attempt * retryMs));
+    }
   }
 }
 

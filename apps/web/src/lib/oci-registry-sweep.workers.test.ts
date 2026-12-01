@@ -333,6 +333,44 @@ describe("the OCI sweep", () => {
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM image_registry_gc_runs WHERE state = 'failed'").first("n")).toBe(2);
   });
 
+  it("releases the gate when D1 fails the manifest batch and the first releases", async () => {
+    // The 2026-12-01 18:17 pass: the batch after the first heartbeat threw, and so
+    // did the release, which left every push refused.
+    const sqlOf = new WeakMap<object, string>();
+    let releaseFailures = 2;
+    const flakyDb = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare") {
+          // bind() gives a new statement, which keeps its SQL too.
+          const tag = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => {
+            sqlOf.set(statement, sql);
+            const bind = statement.bind.bind(statement);
+            statement.bind = (...values: unknown[]) => tag(bind(...values), sql);
+            return statement;
+          };
+          return (sql: string) => tag(target.prepare(sql), sql);
+        }
+        if (property === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            const sql = statements.map((statement) => sqlOf.get(statement) ?? "").join("\n");
+            if (sql.includes("its image was collected")) throw new Error("D1_ERROR: injected batch");
+            if (sql.includes("SET state = 'open'") && releaseFailures-- > 0) throw new Error("D1_ERROR: injected release");
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const report = await delete_({ finishRetryMs: 0 }, later(), "", { DB: flakyDb, VM_IMAGE_REGISTRY_BUCKET: bucket });
+
+    expect(report.error).toContain("injected batch");
+    expect(releaseFailures).toBeLessThan(0);
+    expect(await env.DB.prepare("SELECT state FROM image_registry_admission").first("state")).toBe("open");
+    expect(await env.DB.prepare("SELECT state FROM image_registry_gc_runs").first("state")).toBe("failed");
+  });
+
   it("does not run while a writer is admitted, or while enforcement is off", async () => {
     const orphanKeys = await closure(await image());
     const writer = await admitInternalRegistryOperation({ DB: env.DB }, { operation: "run_start", owner: { kind: "system", id: "w" } });
