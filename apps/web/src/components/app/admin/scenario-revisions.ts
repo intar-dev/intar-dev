@@ -44,6 +44,20 @@ export function useMachineBuilds() {
   });
 }
 
+/** Heliopolis's stored bytes and each image's, for platform admins; null while images live in R2. */
+export function useRegistryUsage(enabled: boolean) {
+  return useQuery({
+    queryKey: ["admin-registry-usage"],
+    queryFn: async () =>
+      (await getJson<{ usage: { stored: number; images: Record<string, number> } | null }>(
+        "/api/admin/registry-usage",
+        "Failed to load registry usage",
+      )).usage,
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
 // A build key is `sha256:<hex>`; the colon stays as is, since the Worker refuses
 // an encoded path. Without an attempt, the newest uploaded attempt's log.
 export const machineBuildLogUrl = (buildKey: string, attempt?: number) =>

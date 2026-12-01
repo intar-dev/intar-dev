@@ -39,6 +39,7 @@ enum Route<'a> {
     Base,
     Tags(&'a str),
     Roots(&'a str),
+    Usage(&'a str),
     Upload(&'a str, &'a str),
     Manifest(&'a str, &'a str),
     Blob(&'a str, &'a str),
@@ -52,6 +53,8 @@ fn parse(path: &str) -> Option<Route<'_>> {
         Route::Tags(name)
     } else if let Some(name) = path.strip_suffix("/roots") {
         Route::Roots(name)
+    } else if let Some(name) = path.strip_suffix("/usage") {
+        Route::Usage(name)
     } else if let Some(name) = path
         .strip_suffix("/blobs/uploads")
         .or_else(|| path.strip_suffix("/blobs/uploads/"))
@@ -70,6 +73,7 @@ fn parse(path: &str) -> Option<Route<'_>> {
         Route::Base => Some(route),
         Route::Tags(name)
         | Route::Roots(name)
+        | Route::Usage(name)
         | Route::Upload(name, _)
         | Route::Manifest(name, _)
         | Route::Blob(name, _) => valid_name(name).then_some(route),
@@ -150,13 +154,14 @@ async fn serve(
         Route::Base => None,
         Route::Tags(name)
         | Route::Roots(name)
+        | Route::Usage(name)
         | Route::Upload(name, _)
         | Route::Manifest(name, _)
         | Route::Blob(name, _) => Some((*name).to_owned()),
     };
     // The challenge names what a token for this request needs.
     let action = match &route {
-        Route::Roots(_) => "roots",
+        Route::Roots(_) | Route::Usage(_) => "roots",
         _ => action_of(&method),
     };
     let presented = bearer(&headers);
@@ -255,6 +260,7 @@ async fn dispatch(app: &App, route: Route<'_>, request: Request, body: Body) -> 
             manifest_delete(app, name, reference, &request).await
         }
         (Route::Tags(name), Method::GET) => tags_list(app, name, &request).await,
+        (Route::Usage(name), Method::GET) => usage(app, name, &request).await,
         (Route::Roots(name), Method::GET | Method::PUT | Method::POST) => {
             roots(app, name, request, body).await
         }
@@ -956,6 +962,53 @@ async fn roots(app: &App, name: &str, request: Request, body: Body) -> Result<Re
         .put_bytes(&roots_key(name), serde_json::to_vec(&roots)?)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// What the bucket stores (`stored`, every blob and manifest, kept or not)
+/// and each root of `name` with everything it references (`images`).
+/// Shared blobs count in every image that holds them. Not OCI; it needs the
+/// `roots` grant, and it reads without the GC lock, so it is a snapshot.
+async fn usage(app: &App, name: &str, request: &Request) -> Result<Response> {
+    if !app.allows(&request.claims, name, "roots", None).await? {
+        return Ok(denied());
+    }
+    let sizes: std::collections::HashMap<String, u64> = app
+        .store
+        .list("oci/sha256/")
+        .await?
+        .into_iter()
+        .filter_map(|object| {
+            let hex = object.key.strip_prefix("oci/sha256/")?;
+            Some((format!("sha256:{hex}"), object.size))
+        })
+        .collect();
+    let manifests: std::collections::HashSet<String> = app
+        .store
+        .list(&format!("repositories/{name}/_manifests/sha256/"))
+        .await?
+        .into_iter()
+        .filter_map(|object| Some(format!("sha256:{}", object.key.rsplit_once('/')?.1)))
+        .collect();
+    let roots: Roots = match app.store.get_bytes(&roots_key(name)).await? {
+        Some(bytes) => serde_json::from_slice(&bytes).context("a stored root set")?,
+        None => Roots::default(),
+    };
+    let mut images = serde_json::Map::new();
+    for root in roots.digests {
+        // A root that is no stored manifest here has no image to size.
+        if !manifests.contains(&root) || !sizes.contains_key(&root) {
+            continue;
+        }
+        let bytes: u64 = std::iter::once(&root)
+            .chain(app.references(&root).await?.iter())
+            .filter_map(|digest| sizes.get(digest))
+            .sum();
+        images.insert(root, json!(bytes));
+    }
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({ "stored": sizes.values().sum::<u64>(), "images": images }),
+    ))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

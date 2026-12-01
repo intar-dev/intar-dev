@@ -744,6 +744,30 @@ async fn gc_keeps_roots_and_deletes_the_rest() {
         challenge(&refused)
     );
 
+    // Usage sizes each root with its config and layers; it needs the roots grant too.
+    let usage: Value = registry
+        .get(Some(&push), "/v2/machines/usage")
+        .await
+        .json()
+        .await
+        .expect("usage");
+    let kept_bytes = manifest_of(&[b"shared", b"kept only"]).len()
+        + b"{}".len()
+        + b"shared".len()
+        + b"kept only".len();
+    assert_eq!(usage["images"], json!({ kept.clone(): kept_bytes }));
+    let stored_before = usage["stored"].as_u64().expect("stored");
+    assert!(stored_before > kept_bytes as u64, "{usage}");
+    let reader =
+        token(json!([{ "type": "repository", "name": "machines", "actions": ["pull", "push"] }]));
+    assert_eq!(
+        registry
+            .get(Some(&reader), "/v2/machines/usage")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     let report = heliopolis::collect(&registry.app).await.expect("GC");
     assert!(report.deleted);
     assert_eq!(report.skipped, vec!["unmanaged".to_owned()]);

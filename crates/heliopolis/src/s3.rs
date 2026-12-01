@@ -26,6 +26,7 @@ pub struct Store {
 pub struct Listed {
     pub key: String,
     pub last_modified: Option<OffsetDateTime>,
+    pub size: u64,
 }
 
 impl Store {
@@ -191,6 +192,7 @@ impl Store {
                     OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
                         .ok()
                 }),
+                size: object.size.unwrap_or(0),
                 key: object.key,
             }));
             match page.next_continuation_token {
