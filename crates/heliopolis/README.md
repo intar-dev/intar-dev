@@ -93,6 +93,7 @@ This is the OCI Distribution v1.1 subset that the conformance suite's pull, push
 - `GET /v2/<name>/tags/list`, with `n` and `last`
 - `DELETE /v2/<name>/blobs/<digest>`
 - `PUT`/`POST`/`GET /v2/<name>/roots` (not OCI): the repository's root set. The Worker writes it whole (`PUT`) or adds digests (`POST`), as `{"digests": [...]}`
+- `GET /v2/<name>/usage` (not OCI, needs `roots`): `{"stored": <bytes of every object under oci/>, "images": {"<root digest>": <bytes>}}`. An image's bytes are its manifest and everything it references; a blob that several images share counts in each
 
 Every request is logged as one `registry.request` record: `sub`, repository,
 digest, status and bytes. That replaces the Worker's `registry.pull` audit.

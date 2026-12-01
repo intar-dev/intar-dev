@@ -112,3 +112,16 @@ export async function heliopolisWriteRoots(env: HeliopolisEnv, digests: string[]
   await response.body?.cancel();
   if (response.status !== 204) throw new HeliopolisUnavailable(`Heliopolis answered ${response.status} to the root set`);
 }
+
+/** What Heliopolis stores: every object's bytes, and each root image's bytes by digest. */
+export type HeliopolisUsage = { stored: number; images: Record<string, number> };
+
+/** {@link HeliopolisUsage} of `machines`, read whole; shared blobs count in every image. */
+export async function heliopolisUsage(env: HeliopolisEnv): Promise<HeliopolisUsage> {
+  const response = await request(env, "/v2/machines/usage", {});
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new HeliopolisUnavailable(`Heliopolis answered ${response.status} to usage`);
+  }
+  return (await response.json()) as HeliopolisUsage;
+}
