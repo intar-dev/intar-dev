@@ -16,17 +16,6 @@ ${CONTROLLER}
 ## Responsible for content (§ 18 (2) MStV)
 
 Stefan Ruzitschka, address as above.
-
-## Disputes
-
-We are neither obliged nor willing to take part in dispute resolution
-proceedings before a consumer arbitration board.
-
-## Liability for links
-
-This site links to sites of others. Their providers alone are responsible for
-what those sites hold. If we learn that a linked page breaks the law, we
-remove the link.
 `;
 
 const PRIVACY = `Last updated: 1 December 2026
