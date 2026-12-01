@@ -31,8 +31,8 @@ Write to this address with any question about your data or to use your rights.
 intar.dev is served by Cloudflare, Inc. (USA). For every request your browser
 sends its IP address, the address of the page, the time, and the browser's user
 agent. Cloudflare needs these to deliver the page and to defend the site against
-attacks. Our server logs and traces leave query strings out and go to
-Grafana Labs (USA, data kept in Grafana Cloud's European region), where we
+attacks. Our server logs and traces, which include your IP address, leave
+query strings out and go to Grafana Labs (USA, data kept in Grafana Cloud's European region), where we
 use them to find faults. Logs and traces are deleted after 14 days.
 
 Legal basis: Art. 6 (1) (f) GDPR. Our legitimate interest is a secure site that
@@ -44,8 +44,9 @@ On intar.dev the page reports errors, load times and how long a scenario takes
 to start. Before anything is sent, the page removes query strings, user names
 and any other values from addresses, and the text of error messages. The
 reports go to our own server, which passes on only their content to Grafana
-Labs, so Grafana never receives your IP address. Nothing is stored in your
-browser for this. Reports are deleted after 14 days. Nothing is used for
+Labs, so your browser never contacts Grafana and the reports carry no IP
+address. Like every request, the one that delivers them appears in our server
+logs (see above). Nothing is stored in your browser for this. Reports are deleted after 14 days. Nothing is used for
 advertising or to follow you across sites.
 
 Legal basis: Art. 6 (1) (f) GDPR. Our legitimate interest is finding and fixing
@@ -87,6 +88,14 @@ Recordings are stored with Cloudflare. If you share a run, anyone with its link
 can watch it until you stop sharing. SSH public keys you add, and servers you
 connect to Intar, are stored with your account.
 
+When you run a scenario in the desktop app, it runs on your own computer. The
+app downloads the scenario's machine images from our image server, hosted by
+Contabo GmbH (Germany), which sees your IP address, and saves the result of
+each run to your account.
+
+If you take a course of an organization, its owners and admins see your name,
+GitHub user name, and for each of its scenarios your progress and solve time.
+
 Do not type passwords or other secrets of your own into a scenario terminal.
 
 Legal basis: Art. 6 (1) (b) GDPR.
@@ -112,7 +121,8 @@ download it.
 
 ## Processors and transfers outside the EU
 
-We use Cloudflare, Inc., Grafana Labs, and Hetzner Online GmbH as processors
+We use Cloudflare, Inc., Grafana Labs, Hetzner Online GmbH and Contabo GmbH as
+processors
 under data processing agreements. Cloudflare and Grafana Labs are based in the
 USA. Transfers to Cloudflare rely on its certification under the EU-US Data
 Privacy Framework (Art. 45 GDPR), transfers to Grafana Labs on the European
