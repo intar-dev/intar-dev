@@ -121,6 +121,7 @@ apt-get -o "$apt_ca" install -y --no-install-recommends \
   libssl-dev \
   make \
   pahole \
+  python3 \
   xz-utils >/dev/null
 test -x /bin/busybox || fail 'busybox-static did not install /bin/busybox'
 test -x /sbin/e2fsck.static || fail 'e2fsck-static did not install /sbin/e2fsck.static'
