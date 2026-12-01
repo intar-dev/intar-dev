@@ -77,7 +77,7 @@ Legal basis: Art. 6 (1) (b) GDPR, as we need the data to provide your account.
 ## Scenarios and runs
 
 A scenario runs on virtual machines hosted by Hetzner Online GmbH (Germany,
-data centers in Germany and Finland). To check your repair and to replay a run
+data centers in the EU). To check your repair and to replay a run
 afterwards, we store the result of each check, the hints you used, and a
 recording of your terminal: what you typed and what the machine printed.
 Recordings are stored with Cloudflare. If you share a run, anyone with its link
@@ -111,8 +111,9 @@ download it.
 
 We use Cloudflare, Inc., Grafana Labs, and Hetzner Online GmbH as processors
 under data processing agreements. Cloudflare and Grafana Labs are based in the
-USA and are certified under the EU-US Data Privacy Framework (Art. 45 GDPR);
-the European Commission's standard contractual clauses apply as well. GitHub
+USA. Transfers to Cloudflare rely on its certification under the EU-US Data
+Privacy Framework (Art. 45 GDPR), transfers to Grafana Labs on the European
+Commission's standard contractual clauses (Art. 46 (2) (c) GDPR). GitHub
 is a separate controller for its sign-in and downloads.
 
 ## How long we keep data
