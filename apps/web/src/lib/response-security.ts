@@ -1,5 +1,7 @@
 const DEFAULT_CONTENT_SECURITY_POLICY =
-  "base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
+  // Only our own images, so no page can send a viewer's IP address to another
+  // server through an image (see /privacy).
+  "base-uri 'none'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob:";
 const DEFAULT_PERMISSIONS_POLICY =
   "accelerometer=(), autoplay=(), camera=(), clipboard-read=(), geolocation=(), gyroscope=(), microphone=(), payment=(), picture-in-picture=(), usb=()";
 const API_CACHE_CONTROL = "private, no-store, max-age=0";

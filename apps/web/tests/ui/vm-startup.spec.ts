@@ -1,5 +1,5 @@
 import type { Page, WebSocketRoute } from "@playwright/test";
-import { expect, test } from "./fixtures/test";
+import { expect, test, type UiHarness } from "./fixtures/test";
 import { FIXED_NOW } from "./fixtures/data";
 import { routeCase } from "./routes";
 import {
@@ -45,7 +45,15 @@ async function captureTerminalControls(page: Page) {
   return { controls, isClosed: () => closed };
 }
 
-test("a lecture start click records terminal-start evidence", async ({ page, ui }) => {
+/**
+ * Clicks Start on a lecture, the way every timed start begins. The timings
+ * live in memory, so the run page must be reached by this in-app navigation.
+ */
+async function startFromLecture(
+  page: Page,
+  ui: UiHarness,
+  options: { runState: "running" | "launching"; search?: string },
+) {
   ui.configure({ sessionRole: "learner", runState: "archived" });
   const course = ui.server.state.courseCatalog[0]!;
   const lecture = course.lectures[1]!;
@@ -55,7 +63,7 @@ test("a lecture start click records terminal-start evidence", async ({ page, ui 
   let startRequests = 0;
   await page.route("**/api/scenarios/intar/repair-nginx/start", async (route) => {
     startRequests += 1;
-    ui.server.setRunState("running");
+    ui.server.setRunState(options.runState);
     await route.fulfill({
       status: 202,
       json: {
@@ -69,9 +77,10 @@ test("a lecture start click records terminal-start evidence", async ({ page, ui 
     });
   });
 
-  await page.goto(`/courses/${course.courseId}/lectures/${lecture.lectureId}`, {
-    waitUntil: "domcontentloaded",
-  });
+  await page.goto(
+    `/courses/${course.courseId}/lectures/${lecture.lectureId}${options.search ?? ""}`,
+    { waitUntil: "domcontentloaded" },
+  );
   await ui.settle();
   const startResponse = page.waitForResponse(
     (response) =>
@@ -81,25 +90,54 @@ test("a lecture start click records terminal-start evidence", async ({ page, ui 
   await page.getByRole("link", { name: "Start scenario" }).click();
   await startResponse;
   await expect(page).toHaveURL("/runs/run-active");
+  return { startRequests: () => startRequests };
+}
+
+/**
+ * Records the page's boot marks. The fixture's fixed clock fakes
+ * \`performance\`, so marks cannot be read back from it.
+ */
+async function recordBootMarks(page: Page) {
+  await page.addInitScript(() => {
+    const marks: Array<{ name: string; detail: unknown }> = [];
+    (window as unknown as { __bootMarks: typeof marks }).__bootMarks = marks;
+    const mark = performance.mark?.bind(performance);
+    performance.mark = ((name: string, options?: PerformanceMarkOptions) => {
+      if (name.startsWith("intar:vm-boot:")) marks.push({ name, detail: options?.detail });
+      return mark?.(name, options);
+    }) as typeof performance.mark;
+  });
+}
+
+/** The timings as the page's boot marks report them. */
+function readBootMarks(page: Page) {
+  return page.evaluate(() => {
+    const marks = (window as unknown as {
+      __bootMarks: Array<{ name: string; detail: { runId: string; scenarioId: string; startUnixMs: number; unixMs: number } }>;
+    }).__bootMarks;
+    if (!marks.length) return null;
+    const { runId, scenarioId, startUnixMs } = marks[0]!.detail;
+    return {
+      runId,
+      scenarioId,
+      startUnixMs,
+      stages: Object.fromEntries(marks.map(({ name, detail }) => [
+        name.slice("intar:vm-boot:".length),
+        detail.unixMs,
+      ])) as Record<string, number>,
+    };
+  });
+}
+
+test("a lecture start click records terminal-start evidence", async ({ page, ui }) => {
+  await recordBootMarks(page);
+  const start = await startFromLecture(page, ui, { runState: "running" });
   await expect(page.locator('[data-terminal-status="connected"]')).toBeVisible();
 
   await expect
-    .poll(() =>
-      page.evaluate(() => {
-        const raw = sessionStorage.getItem("intar:vm-boot:run-active");
-        return raw ? (JSON.parse(raw).stages?.["terminal-connected"] ?? 0) : 0;
-      }),
-    )
+    .poll(async () => (await readBootMarks(page))?.stages["terminal-connected"] ?? 0)
     .toBeGreaterThan(0);
-  const evidence = await page.evaluate(() => {
-    const raw = sessionStorage.getItem("intar:vm-boot:run-active");
-    return raw ? JSON.parse(raw) : null;
-  }) as {
-    runId: string;
-    scenarioId: string;
-    startUnixMs: number;
-    stages: Record<string, number>;
-  } | null;
+  const evidence = await readBootMarks(page);
   expect(evidence).not.toBeNull();
   expect(evidence).toMatchObject({
     runId: "run-active",
@@ -112,7 +150,7 @@ test("a lecture start click records terminal-start evidence", async ({ page, ui 
   expect(evidence!.stages["terminal-connected"]).toBeGreaterThanOrEqual(
     evidence!.startUnixMs,
   );
-  expect(startRequests).toBe(1);
+  expect(start.startRequests()).toBe(1);
 });
 
 test("startup notifications survive phase changes and stay open once the terminal is ready", async ({ page, ui }) => {
@@ -520,30 +558,6 @@ function decodeNonceCommand(payload: Buffer): string | null {
   return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
-/**
- * Seeds the opt-in benchmark evidence for the run the workspace route serves.
- * This is the same record the real Start click writes.
- */
-async function seedBenchmarkEvidence(page: Page) {
-  await page.addInitScript((startUnixMs: number) => {
-    try {
-      window.sessionStorage.setItem(
-        "intar:vm-boot:run-active",
-        JSON.stringify({
-          runId: "run-active",
-          scenarioId: "intar/repair-nginx",
-          startUnixMs,
-          benchmark: true,
-          stages: { "start-click": startUnixMs },
-        }),
-      );
-    } catch {
-      // The opaque initial document has no storage; the real origin runs this
-      // script again before the application boots.
-    }
-  }, FIXED_NOW);
-}
-
 interface BootBenchmarkRecord {
   runId: string;
   startUnixMs: number;
@@ -572,10 +586,9 @@ test("the shell is revealed on the gateway ready frame, not on the status poll",
 }) => {
   const benchmarks = captureBootBenchmark(page);
   const terminal = await captureBenchmarkTerminal(page);
-  await seedBenchmarkEvidence(page);
   // The projection reports a pending shell for the whole test, so a revealed
   // shell can only come from the gateway handshake.
-  await ui.open({ ...routeCase("run-workspace"), runState: "launching" });
+  await startFromLecture(page, ui, { runState: "launching", search: "?bootBenchmark=1" });
 
   await expect.poll(() => terminal.opened()).toBe(true);
   await expect(page.locator("[data-scenario-terminal-ready]")).toHaveCount(0);
@@ -611,8 +624,8 @@ test("the shell is revealed on the gateway ready frame, not on the status poll",
   expect(record.runId).toBe("run-active");
   // The primary interval starts at the click and is never reset by the reveal:
   // only the first command is gated on visibility.
-  expect(record.startUnixMs).toBe(FIXED_NOW);
-  expect(record.stages["terminal-visible"]).toBeGreaterThanOrEqual(FIXED_NOW);
+  expect(record.startUnixMs).toBe(record.stages["start-click"]);
+  expect(record.stages["terminal-visible"]).toBeGreaterThanOrEqual(record.startUnixMs);
   expect(record.firstCommand.startedUnixMs).toBeGreaterThanOrEqual(
     record.stages["terminal-visible"]!,
   );

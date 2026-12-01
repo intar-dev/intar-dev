@@ -3,18 +3,16 @@ import { FIXED_NOW } from "./fixtures/data";
 import { expect, test } from "./fixtures/test";
 import { routeCase } from "./routes";
 
-const onePixelPng = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-  "base64",
-);
-
-test("member and removed-member rows fade the photo in over the initials", async ({
+test("member and removed-member rows show initials and never load a photo", async ({
   page,
   ui,
 }) => {
-  await page.route("https://img.test/**", (route) =>
-    route.fulfill({ contentType: "image/png", body: onePixelPng }),
-  );
+  // A photo URL would send the viewer's IP address to its host (see /privacy).
+  const photoRequests: string[] = [];
+  await page.route("https://img.test/**", (route) => {
+    photoRequests.push(route.request().url());
+    return route.abort();
+  });
   await page.route("**/api/organizations/org-platform", (route) => {
     const detail = ui.server.state.organizationDetail as {
       members: Array<{ userId: string }>;
@@ -47,15 +45,10 @@ test("member and removed-member rows fade the photo in over the initials", async
     path: "/organizations/org-platform?tab=people",
   });
 
-  const mina = page.locator("li", { hasText: "Mina Learner" });
-  await expect(mina.locator('[data-slot="avatar-image"]')).toBeVisible();
-  // The initials stay mounted under the photo.
-  await expect(mina.locator('[data-slot="avatar-fallback"]')).toHaveCount(1);
-  // Members without a photo keep initials only.
-  const owen = page.locator("li", { hasText: "Owen Owner" });
-  await expect(owen.locator('[data-slot="avatar-image"]')).toHaveCount(0);
-  await expect(owen.locator('[data-slot="avatar-fallback"]')).toHaveText("O");
-
-  const rita = page.locator("li", { hasText: "Rita Removed" });
-  await expect(rita.locator('[data-slot="avatar-image"]')).toBeVisible();
+  for (const name of ["Mina Learner", "Owen Owner", "Rita Removed"]) {
+    const row = page.locator("li", { hasText: name });
+    await expect(row.locator('[data-slot="avatar-fallback"]')).toHaveText(name.slice(0, 1));
+    await expect(row.locator("img")).toHaveCount(0);
+  }
+  expect(photoRequests).toEqual([]);
 });

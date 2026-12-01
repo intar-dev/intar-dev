@@ -1,25 +1,35 @@
 import { webcrypto } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  VM_BOOT_MARK_PREFIX,
   associateScenarioRunBootEvidence,
   beginScenarioRunBootEvidence,
+  clearPendingScenarioRunBootEvidence,
   markPendingScenarioRunBootStage,
   markScenarioRunBootStage,
   readScenarioRunBootEvidence,
   startScenarioRunBootBenchmark,
 } from "./scenario-run-performance";
 
+/** The records live in memory, so each test starts a fresh click. */
+function resetEvidence() {
+  clearPendingScenarioRunBootEvidence("repair-nginx");
+}
+
+/** A pending click record exists exactly when another stage can join it. */
+function hasPendingRecord() {
+  return markPendingScenarioRunBootStage("repair-nginx", "probe", 0) !== null;
+}
+
 describe("scenario run boot evidence", () => {
+  beforeEach(resetEvidence);
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
   it("preserves the click time through acceptance and records first terminal milestones", () => {
-    const storage = new MemoryStorage();
     const mark = vi.fn();
-    vi.stubGlobal("window", { sessionStorage: storage });
     vi.stubGlobal("performance", {
       timeOrigin: 1_000,
       now: () => 10,
@@ -95,11 +105,10 @@ describe("scenario run boot evidence", () => {
 
   const CLICK_UNIX_MS = 1_000;
 
-  /** Stubs the browser clock, storage, and cryptography the evidence reads. */
+  /** Stubs the browser clock and cryptography the evidence reads. */
   function stubBrowser(options: { search?: string } = {}) {
-    const storage = new MemoryStorage();
+    resetEvidence();
     vi.stubGlobal("window", {
-      sessionStorage: storage,
       location: { search: options.search ?? "?bootBenchmark=1" },
     });
     vi.stubGlobal("performance", {
@@ -113,7 +122,6 @@ describe("scenario run boot evidence", () => {
       randomUUID: () => "11111111-2222-4333-8444-555555555555",
       subtle: webcrypto.subtle,
     });
-    return storage;
   }
 
   function benchmarkInput() {
@@ -123,10 +131,6 @@ describe("scenario run boot evidence", () => {
       vmName: "vm-1",
       isCurrent: () => true,
     };
-  }
-
-  function pendingRecord(storage: Storage) {
-    return storage.getItem(`${VM_BOOT_MARK_PREFIX}pending:repair-nginx`);
   }
 
   function armBenchmark(
@@ -187,7 +191,7 @@ describe("scenario run boot evidence", () => {
   });
 
   it("keeps this attempt's nonce evidence when a lost response is replayed", () => {
-    const storage = stubBrowser();
+    stubBrowser();
     // The learner clicks at 1 000, the admission commits at 1 120, and that
     // response is lost. The retry replays the run of that same attempt.
     beginScenarioRunBootEvidence("repair-nginx");
@@ -216,12 +220,12 @@ describe("scenario run boot evidence", () => {
       benchmark: true,
       terminalConnectedUnixMs: CLICK_UNIX_MS + 900,
     });
-    expect(pendingRecord(storage)).toBeNull();
+    expect(hasPendingRecord()).toBe(false);
     expect(startScenarioRunBootBenchmark(benchmarkInput())).not.toBeNull();
   });
 
   it("refuses a run that predates the click and arms no nonce", () => {
-    const storage = stubBrowser();
+    stubBrowser();
     beginScenarioRunBootEvidence("repair-nginx");
     associateScenarioRunBootEvidence({
       runId: "run-1",
@@ -236,7 +240,7 @@ describe("scenario run boot evidence", () => {
     expect(startScenarioRunBootBenchmark(benchmarkInput())).toBeNull();
     // The stale click record is dropped, so a later attempt cannot inherit a
     // clock that belongs to no run of its own.
-    expect(pendingRecord(storage)).toBeNull();
+    expect(hasPendingRecord()).toBe(false);
   });
 
   it("refuses a reused response without a usable acceptance time", () => {
@@ -272,50 +276,5 @@ describe("scenario run boot evidence", () => {
     vi.stubGlobal("crypto", undefined);
     expect(startScenarioRunBootBenchmark(input)).toBeNull();
   });
-
-  it("does not block a start when browser storage is unavailable", () => {
-    vi.stubGlobal("window", {
-      get sessionStorage(): Storage {
-        throw new Error("storage disabled");
-      },
-    });
-
-    expect(() => beginScenarioRunBootEvidence("repair-nginx")).not.toThrow();
-    expect(
-      associateScenarioRunBootEvidence({
-        runId: "run-1",
-        scenarioId: "repair-nginx",
-        reused: false,
-        acceptedAt: 1,
-      }),
-    ).toBeNull();
-  });
 });
 
-class MemoryStorage implements Storage {
-  #values = new Map<string, string>();
-
-  get length() {
-    return this.#values.size;
-  }
-
-  clear() {
-    this.#values.clear();
-  }
-
-  getItem(key: string) {
-    return this.#values.get(key) ?? null;
-  }
-
-  key(index: number) {
-    return [...this.#values.keys()][index] ?? null;
-  }
-
-  removeItem(key: string) {
-    this.#values.delete(key);
-  }
-
-  setItem(key: string, value: string) {
-    this.#values.set(key, value);
-  }
-}

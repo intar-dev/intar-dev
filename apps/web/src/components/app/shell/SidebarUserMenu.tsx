@@ -4,6 +4,8 @@ import {
   Laptop2,
   LogOut,
   Moon,
+  Scale,
+  Shield,
   Sun,
   User as UserIcon,
 } from "lucide-react";
@@ -24,7 +26,7 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { initials } from "../lib/format";
 import { useSession } from "../hooks/useSession";
 import { useSignOut } from "../hooks/useSignOut";
@@ -58,7 +60,6 @@ export function SidebarUserMenu() {
               >
                 {/* The username beside it is the accessible name. */}
                 <Avatar aria-hidden="true">
-                  {user.image ? <AvatarImage src={user.image} alt="" /> : null}
                   <AvatarFallback>{initials(username)}</AvatarFallback>
                 </Avatar>
                 <span className="grid flex-1 text-left">
@@ -89,6 +90,14 @@ export function SidebarUserMenu() {
             <DropdownMenuItem render={<Link to="/profile" />}>
               <UserIcon className="size-4" />
               Profile
+            </DropdownMenuItem>
+            <DropdownMenuItem render={<Link to="/imprint" />}>
+              <Scale className="size-4" />
+              Legal notice
+            </DropdownMenuItem>
+            <DropdownMenuItem render={<Link to="/privacy" />}>
+              <Shield className="size-4" />
+              Privacy
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>

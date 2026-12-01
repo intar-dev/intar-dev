@@ -218,7 +218,7 @@ export function checkWorkflowSecurity(repositoryRoot: string): string[] {
       "X-Content-Type-Options: nosniff",
       "Referrer-Policy: no-referrer",
       "Permissions-Policy: accelerometer=(), autoplay=(), camera=(), clipboard-read=(), geolocation=(), gyroscope=(), microphone=(), payment=(), picture-in-picture=(), usb=()",
-      "Content-Security-Policy: base-uri 'none'; object-src 'none'; frame-ancestors 'none'",
+      "Content-Security-Policy: base-uri 'none'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob:",
     ]) {
       if (!staticHeaders.includes(header)) {
         violations.push(`${staticHeadersPath}: missing ${header}`);

@@ -27,7 +27,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { cn, reject } from "@/lib/utils";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -465,7 +465,6 @@ export function Profile() {
       >
         <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
           <Avatar size="lg">
-            {user?.image ? <AvatarImage src={user.image} alt="" /> : null}
             <AvatarFallback>{initials(user?.name)}</AvatarFallback>
           </Avatar>
           {/* Name, username and email share a row when there is room and wrap

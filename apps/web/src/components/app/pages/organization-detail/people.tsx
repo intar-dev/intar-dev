@@ -15,7 +15,7 @@ import { Section } from "../../patterns/Section";
 import { Stat } from "../../patterns/Stat";
 import { ListSkeleton } from "../../patterns/Skeletons";
 import { EmptyState, ErrorState } from "../../patterns/StateCard";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -221,9 +221,6 @@ export function MembersSection({ detail }: { detail: Detail }) {
                 className="flex flex-wrap items-center gap-3 py-3"
               >
                 <Avatar>
-                  {entry.image ? (
-                    <AvatarImage src={entry.image} alt="" />
-                  ) : null}
                   <AvatarFallback>{initials(entry.name)}</AvatarFallback>
                 </Avatar>
                 <div className="min-w-0 flex-1">

@@ -28,33 +28,20 @@ function runKey(runId: string) {
   return `${VM_BOOT_MARK_PREFIX}${runId}`;
 }
 
-function storage(): Storage | null {
-  try {
-    return typeof window === "undefined" ? null : window.sessionStorage;
-  } catch {
-    return null;
-  }
-}
+/**
+ * Kept in memory, never in browser storage (see /privacy). In-app navigation
+ * from the lecture to the run keeps the module alive; a full reload in the
+ * middle of a start loses that start's timing.
+ */
+const records = new Map<string, unknown>();
 
 function read<T>(key: string): T | null {
-  try {
-    const value = storage()?.getItem(key);
-    if (!value) return null;
-    return JSON.parse(value) as T;
-  } catch {
-    return null;
-  }
+  return (records.get(key) as T | undefined) ?? null;
 }
 
 function write(key: string, value: unknown): boolean {
-  const target = storage();
-  if (!target) return false;
-  try {
-    target.setItem(key, JSON.stringify(value));
-    return true;
-  } catch {
-    return false;
-  }
+  records.set(key, value);
+  return true;
 }
 
 function nowUnixMs() {
@@ -189,11 +176,7 @@ export function associateScenarioRunBootEvidence(input: {
     ...(pending.benchmark ? { benchmark: true } : {}),
   };
   if (!write(key, evidence)) return null;
-  try {
-    storage()?.removeItem(pendingKey(input.scenarioId));
-  } catch {
-    // The completed record is enough for the benchmark reader.
-  }
+  records.delete(pendingKey(input.scenarioId));
   for (const [stage, unixMs] of Object.entries(evidence.stages)) {
     emitMark(stage, evidence, unixMs);
   }
@@ -233,27 +216,11 @@ export function readScenarioRunBootEvidence(
 }
 
 export function clearPendingScenarioRunBootEvidence(scenarioId: string) {
-  try {
-    storage()?.removeItem(pendingKey(scenarioId));
-  } catch {
-    // Storage is optional browser diagnostic state.
-  }
+  records.delete(pendingKey(scenarioId));
 }
 
 function clearPreviousScenarioRunBootEvidence() {
-  const target = storage();
-  if (target) {
-    try {
-      for (let index = target.length - 1; index >= 0; index -= 1) {
-        const key = target.key(index);
-        if (key?.startsWith(VM_BOOT_MARK_PREFIX)) {
-          target.removeItem(key);
-        }
-      }
-    } catch {
-      // Storage is optional browser diagnostic state.
-    }
-  }
+  records.clear();
   try {
     for (const entry of performance.getEntriesByType("mark")) {
       if (entry.name.startsWith(VM_BOOT_MARK_PREFIX)) {
