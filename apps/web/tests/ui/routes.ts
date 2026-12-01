@@ -16,6 +16,13 @@ const oauthQuery = new URLSearchParams({
 
 export const ROUTE_CASES = [
   { id: "landing", path: "/", sessionRole: "anonymous" },
+  { id: "public-catalog", path: "/catalog", sessionRole: "anonymous" },
+  {
+    id: "public-course",
+    path: "/catalog/network-basics",
+    sessionRole: "anonymous",
+  },
+  { id: "desktop-app", path: "/desktop", sessionRole: "anonymous" },
   {
     id: "organization-sign-in",
     path: "/organization-sign-in",

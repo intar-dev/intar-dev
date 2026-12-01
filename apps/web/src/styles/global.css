@@ -1217,8 +1217,9 @@ html {
   }
 }
 
-/* The landing page scrolls as three full-screen pages. It has no sticky app
-   bar, so pages snap flush to the top. */
+/* The landing page scrolls as snapped pages: three full screens, then the
+   shorter courses and desktop app sections. It has no sticky app bar, so
+   pages snap flush to the top. */
 html:has(.landing-pages) {
   scroll-snap-type: y mandatory;
   scroll-padding-top: 0;

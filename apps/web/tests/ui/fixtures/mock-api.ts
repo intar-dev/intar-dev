@@ -7,6 +7,52 @@ import {
   type RunFixtureState,
 } from "./data";
 import { sessionFor } from "./sessions";
+import type { PublicCourseDetail } from "@/lib/public-courses";
+
+/** What the public catalog routes answer: this repository's sample course and a second one. */
+const PUBLIC_COURSES: readonly PublicCourseDetail[] = [
+  {
+    courseId: "linux-operations",
+    title: "Linux operations",
+    summary: "Practice diagnosing and repairing common Linux service failures.",
+    lectureCount: 2,
+    scenarioCount: 1,
+    totalMinutes: 23,
+    bodyMarkdown:
+      "Linux services depend on clear checks and safe repairs. This course teaches a repeatable method: understand the service, inspect its state, make the needed change, and verify the result.",
+    sequential: true,
+    lectures: [
+      { title: "Operate before you repair", category: "linux", difficulty: null, estimatedMinutes: 8, hasScenario: false },
+      { title: "Broken Nginx", category: "web", difficulty: "easy", estimatedMinutes: 15, hasScenario: true },
+    ],
+    excerpt: {
+      lectureTitle: "Operate before you repair",
+      markdown:
+        "Reliable repairs start with evidence. Before you change a service, establish what should happen, what is happening now, and what changed. This method makes repairs safer and makes the result easier to verify.",
+    },
+  },
+  {
+    courseId: "network-basics",
+    title: "Network basics",
+    summary: "Find out why two machines cannot reach each other, one layer at a time.",
+    lectureCount: 4,
+    scenarioCount: 3,
+    totalMinutes: 95,
+    bodyMarkdown: "A connection fails at one layer. This course teaches how to find which one.",
+    sequential: false,
+    lectures: [
+      { title: "Names and addresses", category: "network", difficulty: null, estimatedMinutes: 10, hasScenario: false },
+      { title: "A host that cannot resolve", category: "network", difficulty: "easy", estimatedMinutes: 20, hasScenario: true },
+      { title: "A closed port", category: "network", difficulty: "medium", estimatedMinutes: 30, hasScenario: true },
+      { title: "A route that leads nowhere", category: "network", difficulty: "hard", estimatedMinutes: 35, hasScenario: true },
+    ],
+    excerpt: {
+      lectureTitle: "Names and addresses",
+      markdown:
+        "## Theory\n\nA name is looked up before a packet is sent. Check the lookup first:\n\n```sh\n# ask the resolver the machine uses\ngetent hosts intar.example\n```",
+    },
+  },
+];
 
 export interface MockApiServer {
   state: MockApiState;
@@ -572,6 +618,37 @@ export function createMockApiServer(initial: MockApiState): MockApiServer {
           access: session ? "active" : "inactive",
           // On unless a test turns it off, so the admin pages show what they did.
           builderOperations: session !== null && server.state.builderOperations !== false,
+        });
+        return;
+      }
+      if (pathname === "/api/public/courses" && method === "GET") {
+        await json(route, {
+          courses: PUBLIC_COURSES.map(
+            ({ bodyMarkdown, sequential, lectures, excerpt, ...summary }) => summary,
+          ),
+        });
+        return;
+      }
+      const publicCourseId = /^\/api\/public\/courses\/([^/]+)$/.exec(pathname)?.[1];
+      if (publicCourseId && method === "GET") {
+        const course = PUBLIC_COURSES.find(
+          (candidate) => candidate.courseId === publicCourseId,
+        );
+        if (course) await json(route, { course });
+        else {
+          server.expectedNotFound += 1;
+          await json(route, { error: "course not found" }, 404);
+        }
+        return;
+      }
+      if (pathname === "/api/local/app-release" && method === "GET") {
+        await json(route, {
+          protocol: 1,
+          release: {
+            version: "0.8.0",
+            sha256: "0".repeat(64),
+            url: "https://github.com/intar-dev/intar-dev/releases/download/desktop%2Fv0.8.0/intar-desktop_0.8.0_macos_arm64.zip",
+          },
         });
         return;
       }

@@ -33,6 +33,7 @@ Course content and runnable infrastructure form one ordered learning unit. The l
 - Strict courses require each unit to be complete before the next lecture opens.
 - A theory-only unit completes through an explicit learner action. A linked unit completes only after a successful finished scenario run.
 - Lecture text updates do not rebuild VM images and do not reset stable learner progress.
+- Signed-out visitors can read the public catalog: each public course's text, its lecture list, and the first section of its first lecture. They cannot open a lecture or start a scenario.
 - Standalone learner scenarios and browser HCL authoring are not supported.
 - Administrators can bypass course order for proof, but cannot bypass access, membership, readiness, capacity, or host rules.
 

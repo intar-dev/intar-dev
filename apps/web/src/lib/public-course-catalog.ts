@@ -58,7 +58,12 @@ async function loadPublicCatalog(
   request: Request,
 ): Promise<PublicCatalog> {
   const key = new Request(new URL(CACHE_PATH, request.url), { method: "GET" });
-  const cache = typeof caches === "undefined" ? null : caches.default;
+  // `caches.default` is the Worker's own cache; the DOM types know only the
+  // browser's CacheStorage.
+  const cache =
+    typeof caches === "undefined"
+      ? null
+      : ((caches as unknown as { default?: Cache }).default ?? null);
   const hit = await cache?.match(key).catch(() => undefined);
   if (hit) {
     const cached = (await hit.json().catch(() => null)) as PublicCatalog | null;
