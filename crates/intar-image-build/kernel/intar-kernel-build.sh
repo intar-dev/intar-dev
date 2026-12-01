@@ -120,6 +120,7 @@ apt-get -o "$apt_ca" install -y --no-install-recommends \
   libelf-dev \
   libssl-dev \
   make \
+  pahole \
   xz-utils >/dev/null
 test -x /bin/busybox || fail 'busybox-static did not install /bin/busybox'
 test -x /sbin/e2fsck.static || fail 'e2fsck-static did not install /sbin/e2fsck.static'

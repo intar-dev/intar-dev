@@ -200,6 +200,34 @@ pub const KERNEL_REQUIRED_BUILTINS: &[&str] = &[
     "CONFIG_VETH",
     "CONFIG_TUN",
     "CONFIG_PACKET",
+    // Falco's modern eBPF probe: BTF and the tracing it attaches to.
+    "CONFIG_DEBUG_INFO_BTF",
+    "CONFIG_PERF_EVENTS",
+    "CONFIG_FTRACE_SYSCALLS",
+    "CONFIG_BPF_EVENTS",
+    "CONFIG_BPF_JIT",
+    // Cilium's datapath.
+    "CONFIG_NET_CLS_BPF",
+    "CONFIG_NET_CLS_ACT",
+    "CONFIG_NET_ACT_BPF",
+    "CONFIG_NET_SCH_INGRESS",
+    "CONFIG_SCHEDSTATS",
+    "CONFIG_CRYPTO_SHA1",
+    "CONFIG_CRYPTO_USER_API_HASH",
+    "CONFIG_NETFILTER_XT_TARGET_CT",
+    "CONFIG_NETFILTER_XT_TARGET_TPROXY",
+    "CONFIG_NETFILTER_XT_MATCH_SOCKET",
+    // Cilium's transparent encryption: WireGuard and IPsec.
+    "CONFIG_WIREGUARD",
+    "CONFIG_XFRM_USER",
+    "CONFIG_INET_ESP",
+    "CONFIG_INET6_ESP",
+    "CONFIG_CRYPTO_GCM",
+    "CONFIG_CRYPTO_SEQIV",
+    "CONFIG_CRYPTO_CBC",
+    "CONFIG_CRYPTO_HMAC",
+    "CONFIG_CRYPTO_SHA256",
+    "CONFIG_CRYPTO_AES",
 ];
 
 /// What only an x86 guest needs built in, on top of [`KERNEL_REQUIRED_BUILTINS`].
