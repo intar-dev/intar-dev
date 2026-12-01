@@ -56,6 +56,51 @@ const indexRoute = createRoute({
   component: lazyRouteComponent(() => import("./pages/Landing"), "Landing"),
 });
 
+const publicCatalogRoute = createRoute({
+  getParentRoute: () => marketingLayoutRoute,
+  path: "catalog",
+  head: () =>
+    routeHead(
+      "Courses",
+      "The public Intar courses: lectures that teach the idea, and scenarios to apply it in.",
+    ),
+  pendingComponent: FullPageRoutePending,
+  component: lazyRouteComponent(
+    () => import("./pages/public/PublicCatalog"),
+    "PublicCatalog",
+  ),
+});
+
+const publicCourseRoute = createRoute({
+  getParentRoute: () => marketingLayoutRoute,
+  path: "catalog/$courseId",
+  head: () =>
+    routeHead(
+      "Course",
+      "What an Intar course covers, its lectures, and an excerpt from the first one.",
+    ),
+  pendingComponent: FullPageRoutePending,
+  component: lazyRouteComponent(
+    () => import("./pages/public/PublicCourse"),
+    "PublicCourse",
+  ),
+});
+
+const desktopAppRoute = createRoute({
+  getParentRoute: () => marketingLayoutRoute,
+  path: "desktop",
+  head: () =>
+    routeHead(
+      "Desktop app",
+      "Run Intar scenarios on your own Mac with the desktop app.",
+    ),
+  pendingComponent: FullPageRoutePending,
+  component: lazyRouteComponent(
+    () => import("./pages/public/DesktopApp"),
+    "DesktopApp",
+  ),
+});
+
 const oauthConsentRoute = createRoute({
   getParentRoute: () => marketingLayoutRoute,
   path: "oauth/consent",
@@ -459,6 +504,9 @@ const adminUserDetailsRoute = createRoute({
 const routeTree = rootRoute.addChildren([
   marketingLayoutRoute.addChildren([
     indexRoute,
+    publicCatalogRoute,
+    publicCourseRoute,
+    desktopAppRoute,
     oauthConsentRoute,
     organizationSignInRoute,
     organizationDirectSignInRoute,

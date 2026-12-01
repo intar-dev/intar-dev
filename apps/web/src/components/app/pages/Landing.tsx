@@ -1,11 +1,10 @@
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
 import hetznerLogo from "@/assets/hetzner-logo.webp";
 import hosttechLogo from "@/assets/hosttech-logo.svg?url";
 import hosttechLogoLight from "@/assets/hosttech-logo-light.svg?url";
 import namespaceLogo from "@/assets/namespace-logo.png";
-import { BrandMark } from "../patterns/BrandMark";
 import { InlineFeedback } from "../patterns/InlineFeedback";
 import { MetaLine } from "../patterns/MetaLine";
 import { useCallbackErrorCode } from "../hooks/useCallbackErrorCode";
@@ -13,8 +12,11 @@ import { useMyRunsSummary } from "../hooks/useMyRuns";
 import { useSessionAccess } from "../hooks/useSession";
 import { useSignOut } from "../hooks/useSignOut";
 import { useSignupStatus } from "../hooks/useSignupStatus";
-import { ThemeToggle } from "../theme";
 import { RunLoop } from "./landing/RunLoop";
+import { DesktopDownloads, DesktopFacts, DesktopShot } from "./public/DesktopApp";
+import { PublicCourseList } from "./public/PublicCatalog";
+import { PublicFooter, PublicHeader } from "./public/PublicFrame";
+import { publicCoursesQueryOptions } from "./public/public-data";
 import { RunPreview } from "./landing/RunPreview";
 import { signupSpotsLine } from "./landing/signup-spots";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -49,12 +51,10 @@ export function Landing() {
     // The safe-area insets keep the header, sections and footer clear of a
     // landscape notch and the home indicator; the page inset sits inside them.
     <div className="landing-pages relative isolate flex min-h-dvh flex-col overflow-clip bg-canvas pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]">
-      {/* The page scrolls as three snapped screens: the header and page one,
-          the workspace, then page three and the footer. */}
-      <header className="mx-auto flex min-h-14 w-full max-w-7xl shrink-0 snap-start items-center justify-between gap-4 px-[var(--page-inset)] sm:min-h-[4.75rem]">
-        <BrandMark />
-        <ThemeToggle />
-      </header>
+      {/* The page scrolls as snapped screens: the header and page one, the
+          workspace, the run loop, then the courses and the desktop app, each
+          as tall as its content, and the footer. */}
+      <PublicHeader home className="snap-start" />
 
       <main className="flex flex-1 flex-col">
         <div className="flex min-h-[calc(100dvh-3.5rem)] snap-end flex-col justify-center pb-10 sm:min-h-[calc(100dvh-4.75rem)]">
@@ -194,30 +194,93 @@ export function Landing() {
           </div>
         </div>
 
-        {/* ponytail: 5rem approximates the footer; measure it if page three must be exact. */}
+        {/* A little under a full screen, so the next section shows below it. */}
         <div className="flex min-h-[calc(100dvh-5rem)] snap-start flex-col justify-center pb-12">
           <RunLoop />
         </div>
+
+        <LandingCourses />
+
+        <section
+          aria-labelledby="landing-desktop-heading"
+          className="mx-auto grid w-full max-w-7xl snap-start items-center gap-10 px-[var(--page-inset)] py-16 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16 lg:py-24"
+        >
+          <div className="space-y-5">
+            <div className="max-w-[44rem] space-y-3">
+              <p className="text-label">Desktop app</p>
+              <h2 id="landing-desktop-heading" className="text-feature-title text-balance">
+                The same scenarios, on your own Mac.
+              </h2>
+              <p className="text-lede">
+                The app downloads a scenario's machine images, starts them on your computer, and
+                opens a terminal to them. Checks, hints, solutions and replays are the ones the
+                website shows.
+              </p>
+            </div>
+            <div className="space-y-3">
+              <DesktopDownloads noteId="landing-platform-note" />
+              <DesktopFacts noteId="landing-platform-note" />
+              <Link
+                to="/desktop"
+                className="group inline-flex min-h-(--control-standard) items-center gap-2 text-sm font-semibold text-brand-text pointer-coarse:min-h-11"
+              >
+                About the desktop app
+                <ArrowRight
+                  className="size-4 transition-transform duration-(--duration-moderate) ease-enter group-hover:translate-x-(--move-nudge)"
+                  aria-hidden
+                />
+              </Link>
+            </div>
+          </div>
+          <DesktopShot />
+        </section>
       </main>
 
-      <footer className="mx-auto flex w-full max-w-7xl shrink-0 snap-end flex-col items-center gap-2 px-[var(--page-inset)] pb-[max(2rem,env(safe-area-inset-bottom))] text-[0.8125rem] text-faint-foreground sm:flex-row sm:justify-between">
-        <span>Built by Stefan Ruzitschka</span>
-        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
-          <a
-            href="https://github.com/intar-dev"
-            className={footerLinkClassName}
-          >
-            GitHub
-          </a>
-          <a href="https://docs.intar.dev" className={footerLinkClassName}>
-            Documentation
-          </a>
-          <a href="mailto:hello@intar.dev" className={footerLinkClassName}>
-            Sponsorships
-          </a>
-        </div>
-      </footer>
+      <PublicFooter className="snap-end" />
     </div>
+  );
+}
+
+/** How many courses the landing page lists before it sends on to the catalog. */
+const LANDING_COURSES = 3;
+
+// The catalog is an extra here: while it loads, or when it cannot be loaded
+// (a maintenance window fences the API), the landing page simply has no list.
+function LandingCourses() {
+  const catalog = useQuery(publicCoursesQueryOptions);
+  const courses = catalog.data ?? [];
+  if (!courses.length) return null;
+  return (
+    <section
+      aria-labelledby="landing-courses-heading"
+      className="snap-start border-y bg-background"
+    >
+      <div className="mx-auto w-full max-w-7xl px-[var(--page-inset)] py-16 lg:py-24">
+        <div className="flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
+          <div className="max-w-[44rem] space-y-3">
+            <p className="text-label">Courses</p>
+            <h2 id="landing-courses-heading" className="text-feature-title text-balance">
+              Learn the idea first, then apply it in a scenario.
+            </h2>
+          </div>
+          <Link
+            to="/catalog"
+            className="group inline-flex min-h-(--control-standard) items-center gap-2 text-sm font-semibold text-brand-text pointer-coarse:min-h-11"
+          >
+            {courses.length > LANDING_COURSES
+              ? `All ${courses.length} courses`
+              : "All courses"}
+            <ArrowRight
+              className="size-4 transition-transform duration-(--duration-moderate) ease-enter group-hover:translate-x-(--move-nudge)"
+              aria-hidden
+            />
+          </Link>
+        </div>
+        <div className="mt-10">
+          <PublicCourseList courses={courses.slice(0, LANDING_COURSES)} />
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -284,9 +347,6 @@ function SponsorMarks() {
     </aside>
   );
 }
-
-const footerLinkClassName =
-  "inline-flex items-center justify-center text-muted-foreground underline decoration-border underline-offset-4 transition-colors duration-150 hover:text-foreground hover:decoration-border-strong pointer-coarse:min-h-11 pointer-coarse:min-w-11";
 
 const sponsorLinkClassName =
   "inline-flex min-h-11 min-w-11 items-center justify-center rounded-md px-1 opacity-80 transition-opacity duration-200 hover:opacity-100 focus-visible:opacity-100";
