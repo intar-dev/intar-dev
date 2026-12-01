@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { Menu } from "lucide-react";
 import { BrandMark } from "../../patterns/BrandMark";
@@ -26,7 +26,9 @@ export function PublicHeader({
   className?: string;
   home?: boolean;
 }) {
-  const { access } = useSessionAccess();
+  const { access, isLoading } = useSessionAccess();
+  const menu = useRef<HTMLDetailsElement>(null);
+  const closeMenu = () => menu.current?.removeAttribute("open");
   return (
     <header
       className={cn(
@@ -52,7 +54,7 @@ export function PublicHeader({
           ))}
         </nav>
         <ThemeToggle />
-        {home ? null : access === "active" ? (
+        {home || isLoading ? null : access === "active" ? (
           <Link to="/courses" className={buttonVariants({ variant: "outline" })}>
             Your courses
           </Link>
@@ -62,7 +64,20 @@ export function PublicHeader({
             Sign in
           </Link>
         )}
-        <details className="group/menu relative md:hidden">
+        {/* A native disclosure: it closes on Escape, when focus leaves it, and
+            when a link in it is followed. */}
+        <details
+          ref={menu}
+          className="group/menu relative md:hidden"
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || !menu.current?.open) return;
+            closeMenu();
+            menu.current.querySelector("summary")?.focus();
+          }}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) closeMenu();
+          }}
+        >
           <summary
             aria-label="Menu"
             className={buttonVariants({
@@ -81,6 +96,7 @@ export function PublicHeader({
               <Link
                 key={link.to}
                 to={link.to}
+                onClick={closeMenu}
                 className="flex min-h-11 items-center rounded-lg px-3 text-sm font-medium hover:bg-muted aria-[current=page]:text-brand-text"
               >
                 {link.label}

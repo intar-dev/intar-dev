@@ -42,10 +42,31 @@ describe("firstSection", () => {
     expect(firstSection("Intro one.\n\nIntro two.\n\n## Next\n\nHidden.")).toBe("Intro one.\n\nIntro two.");
   });
 
-  it("keeps an opening heading and stops at the next of its level", () => {
-    expect(firstSection("## Theory\n\nKept.\n\n### Detail\n\nAlso kept.\n\n## Apply it\n\nHidden.")).toBe(
-      "## Theory\n\nKept.\n\n### Detail\n\nAlso kept.",
-    );
+  it("keeps an opening heading and stops at the next heading of any level", () => {
+    expect(firstSection("## Theory\n\nKept.\n\n### Detail\n\nHidden.\n\n## Apply it\n\nHidden.")).toBe("## Theory\n\nKept.");
+    expect(firstSection("# Title\n\n## Theory\n\nKept.\n\n## Task\n\nHidden.")).toBe("# Title\n\n## Theory\n\nKept.");
+    expect(firstSection("# Title\r\n\r\nKept.\r\n\r\n## Task\r\n\r\nHidden.")).toBe("# Title\n\nKept.");
+  });
+
+  it.each([
+    ["a setext heading", "Kept.\n\nTask\n----\n\nHidden."],
+    ["an indented heading", "Kept.\n\n   ## Task\n\nHidden."],
+    ["an empty heading", "Kept.\n\n##\n\nHidden."],
+    ["an HTML heading", "Kept.\n\n<h2>Task</h2>\n\nHidden."],
+  ])("stops at %s", (_name, body) => {
+    expect(firstSection(body)).toBe("Kept.");
+  });
+
+  it("keeps a setext title that opens the lecture", () => {
+    expect(firstSection("Title\n=====\n\nKept.\n\nTask\n----\n\nHidden.")).toBe("Title\n=====\n\nKept.");
+  });
+
+  it("closes a code block only with its own fence", () => {
+    const tilde = "Kept.\n\n```sh\n~~~\n# not a heading\n```\n\n## Task\n\nHidden.";
+    expect(firstSection(tilde)).toBe("Kept.\n\n```sh\n~~~\n# not a heading\n```");
+    const longer = "Kept.\n\n````md\n```\n# still code\n```\n````\n\n## Task\n\nHidden.";
+    expect(firstSection(longer)).toBe("Kept.\n\n````md\n```\n# still code\n```\n````");
+    expect(firstSection("```inline``` code.\n\n## Task\n\nHidden.")).toBe("```inline``` code.");
   });
 
   it("does not take a shell comment in a code block for a heading", () => {

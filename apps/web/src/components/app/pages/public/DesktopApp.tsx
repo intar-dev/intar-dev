@@ -139,7 +139,7 @@ export function DesktopShot({ className }: { className?: string }) {
 
 function ShotCarousel() {
   const [index, setIndex] = useState(0);
-  const touchX = useRef<number | null>(null);
+  const touch = useRef<{ x: number; y: number } | null>(null);
   const count = SHOTS.length;
   const go = (next: number) => setIndex((next + count) % count);
   const shot = SHOTS[index] ?? SHOTS[0];
@@ -154,14 +154,18 @@ function ShotCarousel() {
     }
   };
   const onTouchStart = (event: TouchEvent) => {
-    touchX.current = event.touches[0]?.clientX ?? null;
+    const point = event.touches[0];
+    touch.current = point ? { x: point.clientX, y: point.clientY } : null;
   };
   const onTouchEnd = (event: TouchEvent) => {
-    const end = event.changedTouches[0]?.clientX;
-    if (touchX.current === null || end === undefined) return;
-    const moved = end - touchX.current;
-    touchX.current = null;
-    if (Math.abs(moved) > 40) go(index + (moved < 0 ? 1 : -1));
+    const start = touch.current;
+    const end = event.changedTouches[0];
+    touch.current = null;
+    if (!start || !end) return;
+    const dx = end.clientX - start.x;
+    const dy = end.clientY - start.y;
+    // A swipe is mostly sideways; a scroll that drifts is not one.
+    if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) go(index + (dx < 0 ? 1 : -1));
   };
 
   return (
@@ -179,6 +183,9 @@ function ShotCarousel() {
         onKeyDown={onKeyDown}
         onTouchStart={onTouchStart}
         onTouchEnd={onTouchEnd}
+        onTouchCancel={() => {
+          touch.current = null;
+        }}
         className={cn(
           shotFrameClassName,
           "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",

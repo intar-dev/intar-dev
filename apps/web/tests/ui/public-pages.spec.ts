@@ -112,22 +112,31 @@ test("the screenshot carousel moves by button, dot and arrow key", async ({ page
   await frame.focus();
   await page.keyboard.press("ArrowRight");
   await expect(caption).toContainText("The checks prove the fix");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(caption).toContainText("The machines come to you");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
   // One shot is shown at a time; the others wait in the page.
   await expect(carousel.locator("img:visible")).toHaveCount(1);
+  await expect(caption).toContainText("The checks prove the fix");
 });
 
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  for (const id of ["public-catalog", "public-course", "desktop-app"] as const) {
+  for (const id of ["landing", "public-catalog", "public-course", "desktop-app"] as const) {
     test(`${id} fits the screen and folds its links into a menu`, async ({ page, ui }) => {
       await ui.open({ ...routeCase(id), theme: "light" });
 
       await expectNoHorizontalOverflow(page);
       await page.getByLabel("Menu").click();
-      await expect(
-        page.getByRole("navigation", { name: "Site" }).getByRole("link", { name: "Desktop app" }),
-      ).toBeVisible();
+      const link = page
+        .getByRole("navigation", { name: "Site" })
+        .getByRole("link", { name: "Desktop app" });
+      await expect(link).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(link).toBeHidden();
     });
   }
 });

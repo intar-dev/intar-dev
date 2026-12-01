@@ -60,14 +60,44 @@ export interface PublicCourseDetail extends PublicCourseSummary {
 /** An excerpt never runs past this, however long the first section is. */
 export const PUBLIC_EXCERPT_MAX_CHARS = 1_200;
 
-const HEADING = /^(#{1,6})\s+\S/;
-const FENCE = /^\s*(```|~~~)/;
+const ATX_HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
+const HTML_HEADING = /^ {0,3}<h[1-6][\s>]/i;
+const SETEXT_UNDERLINE = /^ {0,3}(?:=+|-+)\s*$/;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 /**
- * The first section of a lecture: its opening text up to the next heading. A
- * body that opens with a heading keeps that heading and stops at the next one
- * of the same or a higher level. The cut happens here, on the server, so the
- * rest of the lecture never reaches a signed-out visitor.
+ * Follows fenced code blocks line by line, as CommonMark closes them: only a
+ * fence of the same character, at least as long as the one that opened.
+ */
+function fenceTracker() {
+  let open: { char: string; length: number } | null = null;
+  return {
+    /** Whether `line` is inside a code block, its fence lines included. */
+    inside(line: string): boolean {
+      if (open) {
+        const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line)?.[1];
+        if (close && close[0] === open.char && close.length >= open.length) {
+          open = null;
+        }
+        return true;
+      }
+      const match = FENCE_OPEN.exec(line);
+      const marker = match?.[1];
+      // A backtick fence cannot have a backtick after it: that is inline code.
+      if (!marker || (marker[0] === "`" && match?.[2]?.includes("`"))) {
+        return false;
+      }
+      open = { char: marker.charAt(0), length: marker.length };
+      return true;
+    },
+  };
+}
+
+/**
+ * The first section of a lecture: its opening heading, if it has one, and the
+ * text up to the next heading of any level. The cut happens here, on the
+ * server, so the rest of the lecture never reaches a signed-out visitor. It
+ * errs toward a shorter excerpt: any heading after the first text ends it.
  */
 export function firstSection(
   markdown: string,
@@ -75,18 +105,43 @@ export function firstSection(
 ): string {
   const lines = markdown.replace(/\r\n?/g, "\n").trim().split("\n");
   const kept: string[] = [];
-  let fenced = false;
-  let openingLevel: number | null = null;
-  for (const [index, line] of lines.entries()) {
-    if (FENCE.test(line)) fenced = !fenced;
-    const level = fenced ? null : (HEADING.exec(line)?.[1]?.length ?? null);
-    if (level !== null) {
-      if (index === 0) openingLevel = level;
-      else if (openingLevel === null || level <= openingLevel) break;
+  const fence = fenceTracker();
+  // Text that is not a heading: once there is some, the next heading ends it.
+  let hasBody = false;
+  for (const line of lines) {
+    if (fence.inside(line)) {
+      hasBody = true;
+      kept.push(line);
+      continue;
     }
+    if (ATX_HEADING.test(line) || HTML_HEADING.test(line)) {
+      if (hasBody) break;
+      kept.push(line);
+      continue;
+    }
+    const previous = kept.at(-1) ?? "";
+    if (SETEXT_UNDERLINE.test(line) && previous.trim() !== "") {
+      // The line above is this heading's text. It counted as body when it was
+      // read, so look at what came before it.
+      const before = kept.slice(0, -1);
+      if (before.some((earlier) => earlier.trim() !== "" && !isHeadingLine(earlier))) {
+        kept.pop();
+        break;
+      }
+      kept.push(line);
+      hasBody = false;
+      continue;
+    }
+    if (line.trim() !== "") hasBody = true;
     kept.push(line);
   }
   return capAtBlock(kept.join("\n").trim(), maxChars);
+}
+
+function isHeadingLine(line: string): boolean {
+  return (
+    ATX_HEADING.test(line) || HTML_HEADING.test(line) || SETEXT_UNDERLINE.test(line)
+  );
 }
 
 /** Cuts between blocks, so a paragraph or a code block is whole or absent. */
@@ -106,7 +161,8 @@ function capAtBlock(section: string, maxChars: number): string {
   if (joined.length <= maxChars) return joined;
   // One block longer than the cap: a paragraph is cut on a word, and a code
   // block is dropped, because half a fence would swallow the rest of the page.
-  return joined.split("\n").some((line) => FENCE.test(line))
+  const fence = fenceTracker();
+  return joined.split("\n").some((line) => fence.inside(line))
     ? ""
     : `${joined.slice(0, maxChars).replace(/\s+\S*$/, "")}…`;
 }
@@ -114,9 +170,9 @@ function capAtBlock(section: string, maxChars: number): string {
 function splitBlocks(section: string): string[] {
   const blocks: string[] = [];
   let current: string[] = [];
-  let fenced = false;
+  const fence = fenceTracker();
   for (const line of section.split("\n")) {
-    if (FENCE.test(line)) fenced = !fenced;
+    const fenced = fence.inside(line);
     if (!fenced && line.trim() === "") {
       if (current.length) blocks.push(current.join("\n"));
       current = [];

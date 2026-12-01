@@ -157,30 +157,38 @@ export function PublicCourse() {
   return (
     <PublicPage>
       <div className="mx-auto w-full max-w-7xl px-[var(--page-inset)] pt-2 pb-16 sm:pt-4">
-        {course.data ? null : <h1 className="sr-only">Course</h1>}
-        {course.isPending ? (
-          <div className="surface-raised space-y-4 rounded-xl border bg-background p-6 lg:p-8" aria-hidden="true">
-            <Skeleton className="h-9 w-80 max-w-full" />
-            <Skeleton className="h-6 w-full max-w-2xl" />
-            <Skeleton className="h-40 w-full max-w-2xl" />
-          </div>
-        ) : course.error instanceof PublicCourseNotFound ? (
-          <div className="space-y-4">
-            <BackLink />
-            <EmptyState
-              icon={<SearchX />}
-              title="This course is not in the public catalog"
-              description="It may have been renamed or removed."
-            />
-          </div>
-        ) : course.isError ? (
-          <ErrorState
-            title="The course could not be loaded"
-            description="Intar may be under maintenance. Try again in a moment."
-            onRetry={() => course.refetch()}
-          />
-        ) : (
+        {/* A course that was loaded stays on the page when a later refresh fails. */}
+        {course.data ? (
           <CourseBody course={course.data} />
+        ) : (
+          <>
+            <h1 className="sr-only">Course</h1>
+            {course.error instanceof PublicCourseNotFound ? (
+              <div className="space-y-4">
+                <BackLink />
+                <EmptyState
+                  icon={<SearchX />}
+                  title="This course is not in the public catalog"
+                  description="It may have been renamed or removed."
+                />
+              </div>
+            ) : course.isError ? (
+              <ErrorState
+                title="The course could not be loaded"
+                description="Intar may be under maintenance. Try again in a moment."
+                onRetry={() => course.refetch()}
+              />
+            ) : (
+              <div
+                className="surface-raised space-y-4 rounded-xl border bg-background p-6 lg:p-8"
+                aria-hidden="true"
+              >
+                <Skeleton className="h-9 w-80 max-w-full" />
+                <Skeleton className="h-6 w-full max-w-2xl" />
+                <Skeleton className="h-40 w-full max-w-2xl" />
+              </div>
+            )}
+          </>
         )}
       </div>
     </PublicPage>
