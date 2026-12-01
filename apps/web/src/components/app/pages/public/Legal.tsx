@@ -44,8 +44,8 @@ On intar.dev the page reports errors, load times and how long a scenario takes
 to start. Before anything is sent, the page removes query strings, user names
 and any other values from addresses, and the text of error messages. The
 reports go to our own server, which passes on only their content to Grafana
-Labs, so Grafana never receives your IP address. Nothing is stored in your
-browser for this. Reports are deleted after 14 days. Nothing is used for
+Labs, so Grafana never receives your IP address. Reports are deleted after 14
+days. Nothing is used for
 advertising or to follow you across sites.
 
 Legal basis: Art. 6 (1) (f) GDPR. Our legitimate interest is finding and fixing
@@ -53,9 +53,14 @@ faults.
 
 ## Cookies and local storage
 
-We set only the cookies that keep you signed in and protect sign-in against
-forgery. Your browser also keeps your light or dark theme choice. We use no
-tracking or advertising cookies, so there is no cookie banner.
+We set the cookies that keep you signed in and protect sign-in against forgery,
+and a \`sidebar_state\` cookie that remembers for a year whether you closed the
+app's sidebar. Your browser also keeps your light or dark theme choice. When
+you connect to a scenario with your own SSH client, its temporary key is kept
+in session storage until it expires or you close the tab. While a scenario
+starts, the page keeps its start-up times there too, to measure how long
+scenarios take to start. We use no tracking or advertising cookies, so there is
+no cookie banner.
 
 Legal basis: § 25 (2) No. 2 TDDDG.
 
@@ -118,9 +123,14 @@ is a separate controller for its sign-in and downloads.
 
 ## How long we keep data
 
-Account data, runs, recordings, keys and forum posts are kept until you ask us
-to delete your account. Shared run links end when you stop sharing. Data we must
-keep by law is kept for the period the law requires.
+Your account data is kept until you ask us to delete your account. Then we
+delete your sign-in accounts, sessions, SSH keys and invitations, stop your
+running scenarios and shared runs, and replace your name, user name and email
+address with "Deleted user". Your past runs, their recordings and your forum
+posts stay, shown as "Deleted user" and no longer linked to you. If you want
+those removed too, say so when you ask, and we delete them. Shared run links end
+when you stop sharing. Data we must keep by law is kept for the period the law
+requires.
 
 ## Your rights
 
