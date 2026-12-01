@@ -24,6 +24,7 @@ import {
   CollapsibleContent,
 } from "@/components/ui/collapsible";
 import { HostOnboardingPanel } from "@/components/app/HostOnboardingPanel";
+import { RegistryStorage } from "@/components/app/admin/RegistryStorage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -363,6 +364,8 @@ export function AdminHosts() {
           }
         />
       )}
+
+      <RegistryStorage />
 
       <Dialog
         open={removeTarget !== null}

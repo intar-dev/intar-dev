@@ -537,9 +537,6 @@ export async function settleVerifyRun(
 
 export interface MachineBuildSummary {
   buildKey: string;
-  /** The images the build's result recorded, null until then. */
-  imageDigest: string | null;
-  arm64ImageDigest: string | null;
   bundleRev: string;
   organizationId: string | null;
   target: string;
@@ -567,17 +564,15 @@ function buildReaderSql(actor: number): string {
 export async function listAdministeredMachineBuilds(actorUserId: string): Promise<MachineBuildSummary[]> {
   const { results } = await env.DB.prepare(
     `SELECT build.build_key, build.bundle_rev, bundle.organization_id, build.target_json, build.state, build.phase,
-        build.attempt, build.error, build.log_key, build.created_at, build.updated_at,
-        build.image_digest, build.arm64_image_digest
+        build.attempt, build.error, build.log_key, build.created_at, build.updated_at
       FROM machine_builds build LEFT JOIN bundles bundle ON bundle.rev = build.bundle_rev
       WHERE ${buildReaderSql(1)} ORDER BY build.updated_at DESC LIMIT 200`,
   ).bind(actorUserId).all<{
     build_key: string; bundle_rev: string; organization_id: string | null; target_json: string; state: string;
     phase: string | null; attempt: number; error: string | null; log_key: string | null; created_at: number; updated_at: number;
-    image_digest: string | null; arm64_image_digest: string | null;
   }>();
   return results.map((row) => ({
-    buildKey: row.build_key, imageDigest: row.image_digest, arm64ImageDigest: row.arm64_image_digest, bundleRev: row.bundle_rev, organizationId: row.organization_id,
+    buildKey: row.build_key, bundleRev: row.bundle_rev, organizationId: row.organization_id,
     target: buildTargetLabel(row.target_json), state: row.state, phase: row.phase, attempt: row.attempt,
     error: row.error, hasLog: row.log_key !== null,
     logAttempts: Array.from({ length: logKeyAttempt(row.log_key) }, (_, index) => index + 1), createdAt: row.created_at, updatedAt: row.updated_at,

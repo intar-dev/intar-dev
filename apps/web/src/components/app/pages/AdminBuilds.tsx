@@ -6,9 +6,8 @@ import {
   machineBuildLogUrl,
   shortRev,
   useMachineBuilds,
-  useRegistryUsage,
 } from "@/components/app/admin/scenario-revisions";
-import { formatBytes, formatRelativeTime } from "@/components/app/lib/format";
+import { formatRelativeTime } from "@/components/app/lib/format";
 import {
   COLLECTION_PAGE_SIZE,
   PaginatedCollection,
@@ -48,8 +47,6 @@ export function AdminBuilds() {
   usePageChrome({ back });
   const builds = useMachineBuilds();
   const records = builds.data ?? [];
-  const usage = useRegistryUsage(manage);
-  const images = usage.data?.images ?? {};
   const count = (predicate: (build: MachineBuildSummary) => boolean) => records.filter(predicate).length;
 
   return (
@@ -65,35 +62,6 @@ export function AdminBuilds() {
         <BuildCount label="Succeeded" value={count((build) => build.state === "succeeded")} tone="success" />
         <BuildCount label="Failed" value={count((build) => build.state === "failed")} tone="error" />
       </Section>
-
-      {manage ? (
-        <Section
-          variant="flat"
-          density="compact"
-          title="Registry storage"
-          description="Machine images in Heliopolis. A layer that several images share counts in each image."
-          bodyClassName="grid grid-cols-2 gap-4 border-t pt-4 sm:grid-cols-4"
-        >
-          {usage.error ? (
-            <p className="col-span-full text-sm text-destructive">
-              {usage.error instanceof Error ? usage.error.message : "Failed to load registry usage"}
-            </p>
-          ) : usage.isPending ? (
-            <p className="col-span-full text-metadata">Reading the registry…</p>
-          ) : usage.data === null ? (
-            <p className="col-span-full text-metadata">Machine images are not in Heliopolis yet.</p>
-          ) : (
-            <>
-              <BuildStat label="Stored" value={formatBytes(usage.data.stored)} />
-              <BuildStat label="Kept images" value={String(Object.keys(images).length)} />
-              <BuildStat
-                label="Largest image"
-                value={formatBytes(Math.max(0, ...Object.values(images)))}
-              />
-            </>
-          )}
-        </Section>
-      ) : null}
 
       {builds.error ? (
         <ErrorState
@@ -114,7 +82,7 @@ export function AdminBuilds() {
           <PaginatedCollection items={records} pageSize={COLLECTION_PAGE_SIZE.dense} itemLabel="builds">
             {(visible) => (
               <div className="divide-y">
-                {visible.map((build) => <BuildRow key={build.buildKey} build={build} images={images} />)}
+                {visible.map((build) => <BuildRow key={build.buildKey} build={build} />)}
               </div>
             )}
           </PaginatedCollection>
@@ -124,10 +92,7 @@ export function AdminBuilds() {
   );
 }
 
-function BuildRow({ build, images }: { build: MachineBuildSummary; images: Record<string, number> }) {
-  const size = (digest: string | null) => (digest && images[digest] !== undefined ? formatBytes(images[digest]) : null);
-  const amd64 = size(build.imageDigest);
-  const arm64 = size(build.arm64ImageDigest);
+function BuildRow({ build }: { build: MachineBuildSummary }) {
   return (
     <div className="grid gap-4 py-3 first:pt-0 last:pb-0 lg:grid-cols-[minmax(0,1fr)_auto]">
       <div className="min-w-0 space-y-3">
@@ -147,9 +112,6 @@ function BuildRow({ build, images }: { build: MachineBuildSummary; images: Recor
           <BuildMeta label="Attempt" value={String(build.attempt)} />
           <BuildMeta label="Queued" value={formatRelativeTime(build.createdAt)} />
           <BuildMeta label="Updated" value={formatRelativeTime(build.updatedAt)} />
-          {amd64 || arm64 ? (
-            <BuildMeta label="Image size" value={[amd64 && `${amd64} amd64`, arm64 && `${arm64} arm64`].filter(Boolean).join(" · ")} />
-          ) : null}
         </div>
         {build.error ? (
           <Alert variant="destructive">
@@ -198,15 +160,6 @@ function BuildCount({ label, value, tone = "default" }: { label: string; value: 
       >
         {value}
       </p>
-    </div>
-  );
-}
-
-function BuildStat({ label, value }: { label: string; value: string }) {
-  return (
-    <div>
-      <p className="text-label">{label}</p>
-      <p className="mt-1 text-section-title tabular-nums">{value}</p>
     </div>
   );
 }
