@@ -18,7 +18,7 @@ import { EmptyState, ErrorState } from "@/components/app/patterns/StateCard";
 import { StatusToken } from "@/components/app/patterns/StatusToken";
 import { usePageChrome } from "@/components/app/shell/page-chrome";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -260,7 +260,6 @@ export function AdminUserDetails() {
         title={
           <span className="inline-flex items-center gap-3">
             <Avatar>
-              {person.image ? <AvatarImage src={person.image} alt="" /> : null}
               <AvatarFallback>
                 {(person.name || person.username || "?").slice(0, 1).toUpperCase()}
               </AvatarFallback>

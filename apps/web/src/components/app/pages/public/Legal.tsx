@@ -41,15 +41,15 @@ works.
 ## Error and performance reports
 
 On intar.dev the page reports errors, load times and how long a scenario takes
-to start to Grafana Labs. Before anything is sent, the page removes query
-strings, user names and any other values from addresses, and the text of error
-messages. A random session ID is kept in your browser's session storage and
-deleted when you close the tab. Reports are deleted after 14 days. Nothing is
-used for advertising or to follow you across sites.
+to start. Before anything is sent, the page removes query strings, user names
+and any other values from addresses, and the text of error messages. The
+reports go to our own server, which passes on only their content to Grafana
+Labs, so Grafana never receives your IP address. Nothing is stored in your
+browser for this. Reports are deleted after 14 days. Nothing is used for
+advertising or to follow you across sites.
 
-Legal basis: Art. 6 (1) (f) GDPR and § 25 (2) No. 2 TDDDG. Our legitimate
-interest is finding and fixing faults. Blocking the requests to
-grafana.net in your browser stops the reports; the site works without them.
+Legal basis: Art. 6 (1) (f) GDPR. Our legitimate interest is finding and fixing
+faults.
 
 ## Cookies and local storage
 
@@ -65,8 +65,8 @@ You sign in with GitHub or with your organization's single sign-on. We then
 receive and store your name, user name, email address, profile picture
 address, and the ID of your account with that provider. For each signed-in
 session we store your IP address and user agent, to show you your sessions and
-to detect misuse. Your profile picture is loaded from GitHub's servers, which
-then see your IP address.
+to detect misuse. We do not show profile pictures, so using the site does not
+load anything from GitHub.
 
 When you sign in with GitHub, GitHub, Inc. (USA) processes your data under its
 own privacy statement. Organization sign-in is run by your organization, which
