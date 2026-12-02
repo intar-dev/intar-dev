@@ -223,6 +223,13 @@ describe("removal migration D1 rehearsal", () => {
     expect(comparePreservedTables(new Map([["scenario_sources", source]]), new Map([["scenario_sources", dropped]])).preservedRows).toBe(1);
     expect(() => comparePreservedTables(new Map([["scenario_sources", source]]), new Map([["scenario_sources", { ...dropped, rows: [["'y'"]] }]]))).toThrow(/rows of scenario_sources/u);
     expect(() => comparePreservedTables(new Map([["scenarios", source]]), new Map([["scenarios", dropped]]))).toThrow(/dropped a column of scenarios/u);
+    // A redefined table may change its definition, never its columns or
+    // rows: 0056 lets workshop_grants.organization_id be null.
+    const grants = { sql: "CREATE TABLE workshop_grants (a NOT NULL)", columns: ["a"], rows: [["'x'"]] };
+    const nullable = { ...grants, sql: "CREATE TABLE \"workshop_grants\" (a)" };
+    expect(comparePreservedTables(new Map([["workshop_grants", grants]]), new Map([["workshop_grants", nullable]])).preservedRows).toBe(1);
+    expect(() => comparePreservedTables(new Map([["workshop_grants", grants]]), new Map([["workshop_grants", { ...nullable, rows: [] }]]))).toThrow(/rows of workshop_grants/u);
+    expect(() => comparePreservedTables(new Map([["workshop_grants", grants]]), new Map([["workshop_grants", { ...nullable, columns: ["b"] }]]))).toThrow(/dropped a column of workshop_grants/u);
     // An added column and an empty added table are what the additive migrations do.
     const added = { sql: "CREATE TABLE t (a, b)", columns: ["a", "b"], rows: [["'x'", "NULL"]] };
     const empty = { sql: "CREATE TABLE u (c)", columns: ["c"], rows: [] };

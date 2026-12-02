@@ -38,6 +38,13 @@ export interface RehearsalEvidence {
 export const REBUILT_TABLES: readonly string[] = ["runtime_vms"];
 
 /**
+ * The tables the pending migrations may redefine, keeping every column and
+ * every row: 0056 rebuilds workshop_grants to let `organization_id` be null,
+ * for a grant from the public catalog (#586).
+ */
+export const REDEFINED_TABLES: readonly string[] = ["workshop_grants"];
+
+/**
  * The columns the pending migrations may drop, by table; any other dropped
  * column fails the rehearsal. 0053 drops what approval, rollback and play
  * left (#494). Rows are compared in the columns that remain.
@@ -128,7 +135,7 @@ export async function snapshotTables(
 /**
  * Every table present before the migrations must keep every column it had,
  * except the ones DROPPED_COLUMNS allows, and hold the rows it held, compared in those columns; a table whose columns
- * did not change must also keep its definition, unless it is a rebuilt one.
+ * did not change must also keep its definition, unless it is a rebuilt or redefined one.
  * A table the migrations add must be empty.
  */
 export function comparePreservedTables(
@@ -154,7 +161,7 @@ export function comparePreservedTables(
           : [-1]);
     if (kept.includes(-1)) throw new Error(`the migrations dropped a column of ${name}`);
     const sameColumns = JSON.stringify(earlier.columns) === JSON.stringify(table.columns);
-    if (sameColumns && !rebuilt && earlier.sql !== table.sql) {
+    if (sameColumns && !rebuilt && !REDEFINED_TABLES.includes(name) && earlier.sql !== table.sql) {
       throw new Error(`the migrations changed the definition of ${name}`);
     }
     const project = (columns: readonly string[], rows: TableSnapshot["rows"]) => {
