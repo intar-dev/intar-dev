@@ -200,6 +200,34 @@ pub const KERNEL_REQUIRED_BUILTINS: &[&str] = &[
     "CONFIG_VETH",
     "CONFIG_TUN",
     "CONFIG_PACKET",
+    // Falco's modern eBPF probe: BTF and the tracing it attaches to.
+    "CONFIG_DEBUG_INFO_BTF",
+    "CONFIG_PERF_EVENTS",
+    "CONFIG_FTRACE_SYSCALLS",
+    "CONFIG_BPF_EVENTS",
+    "CONFIG_BPF_JIT",
+    // Cilium's datapath.
+    "CONFIG_NET_CLS_BPF",
+    "CONFIG_NET_CLS_ACT",
+    "CONFIG_NET_ACT_BPF",
+    "CONFIG_NET_SCH_INGRESS",
+    "CONFIG_SCHEDSTATS",
+    "CONFIG_CRYPTO_SHA1",
+    "CONFIG_CRYPTO_USER_API_HASH",
+    "CONFIG_NETFILTER_XT_TARGET_CT",
+    "CONFIG_NETFILTER_XT_TARGET_TPROXY",
+    "CONFIG_NETFILTER_XT_MATCH_SOCKET",
+    // Cilium's transparent encryption: WireGuard and IPsec.
+    "CONFIG_WIREGUARD",
+    "CONFIG_XFRM_USER",
+    "CONFIG_INET_ESP",
+    "CONFIG_INET6_ESP",
+    "CONFIG_CRYPTO_GCM",
+    "CONFIG_CRYPTO_SEQIV",
+    "CONFIG_CRYPTO_CBC",
+    "CONFIG_CRYPTO_HMAC",
+    "CONFIG_CRYPTO_SHA256",
+    "CONFIG_CRYPTO_AES",
 ];
 
 /// What only an x86 guest needs built in, on top of [`KERNEL_REQUIRED_BUILTINS`].
@@ -454,11 +482,11 @@ const KERNEL_ARTIFACT_RELEASES: &str = "https://github.com/intar-dev/intar-dev/r
 /// set; these pins are what an image trusts, the release is only where the
 /// bytes are kept. A profile change needs new pins: run the workflow on the
 /// branch, then put the checksums it prints here.
-pub const KERNEL_ARTIFACT_SET: &str = "b8d31aa5fd68";
+pub const KERNEL_ARTIFACT_SET: &str = "20144cb12cb1";
 const KERNEL_ARTIFACT_SHA256_AMD64: &str =
-    "dfba16fe7113cc1ee7697ba1eb08f47bcd97db9f39b541a019eb3772283651e8";
+    "d5ac2e7736b146e0defe7595eaff43773bcea037b5ce80361d5dcef2aa839efb";
 const KERNEL_ARTIFACT_SHA256_ARM64: &str =
-    "d2691a66c6537488ec5a6acb62290fb91bc84e6dafeb05f17ee3efe180bbee7d";
+    "dab8cf77d0d47f117210d1406304d14adad2318416edea93860795287d2e5360";
 
 /// The identity of the kernels this source builds, for both architectures:
 /// every input that decides a published file's bytes.
