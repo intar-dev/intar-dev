@@ -186,10 +186,12 @@ async fn relay_peer_tasks(
     let mut sent = PeerTasks::default();
     loop {
         let machines = peer_machines(&inner, &target).await;
-        let peers = peer_tasks(
-            labs.iter()
-                .filter_map(|(vm, lab)| Some((machines.get(vm)?.as_str(), lab))),
-        );
+        // A lab counts only for the peer's current generation: a VM
+        // recreated in the same run must not inherit its predecessor's.
+        let peers = peer_tasks(labs.iter().filter_map(|(vm, (generation, lab))| {
+            let (machine, current) = machines.get(vm)?;
+            (current == generation).then_some((machine.as_str(), lab))
+        }));
         if peers != sent {
             if let Err(error) = write.write_all(&peer_tasks_frame(peers.clone())).await {
                 warn!(error = %error, vm = target.vm_name, "failed to send PeerTasks");
@@ -199,7 +201,7 @@ async fn relay_peer_tasks(
         }
         match updates.recv().await {
             Ok(update) if update.run_id == target.run_id && update.vm_name != target.vm_name => {
-                labs.insert(update.vm_name, update.lab);
+                labs.insert(update.vm_name, (update.jail_generation, update.lab));
             }
             Ok(_) => {}
             Err(RecvError::Lagged(_)) => labs = stored_peer_labs(&inner, &target).await,
@@ -208,9 +210,10 @@ async fn relay_peer_tasks(
     }
 }
 
-/// The run's other VMs, by their name in the scenario (what the guest sees).
+/// The run's other VMs: their name in the scenario (what the guest sees) and
+/// their current jail generation.
 #[cfg(target_os = "linux")]
-async fn peer_machines(inner: &Inner, target: &ReportTarget) -> BTreeMap<String, String> {
+async fn peer_machines(inner: &Inner, target: &ReportTarget) -> BTreeMap<String, (String, String)> {
     inner
         .states
         .read()
@@ -222,28 +225,39 @@ async fn peer_machines(inner: &Inner, target: &ReportTarget) -> BTreeMap<String,
             if details.run_id.as_deref() != Some(target.run_id.as_str()) {
                 return None;
             }
-            Some((vm_name.clone(), details.machine_name.clone()?))
+            Some((
+                vm_name.clone(),
+                (
+                    details.machine_name.clone()?,
+                    details.jail_generation.clone()?,
+                ),
+            ))
         })
         .collect()
 }
 
 /// The newest lab each of the run's other VMs has reported: a report short
-/// of its ready commit, else the persisted one.
+/// of its ready commit, else the persisted one; each with its generation.
 #[cfg(target_os = "linux")]
-async fn stored_peer_labs(inner: &Inner, target: &ReportTarget) -> BTreeMap<String, VmLabV1> {
+async fn stored_peer_labs(
+    inner: &Inner,
+    target: &ReportTarget,
+) -> BTreeMap<String, (String, VmLabV1)> {
     let mut labs = BTreeMap::new();
     for vm_name in peer_machines(inner, target).await.into_keys() {
         let kept = inner.uncommitted_reports.lock().ok().and_then(|reports| {
             reports
                 .get(&vm_name)
                 .filter(|report| report.run_id == target.run_id)
-                .map(|report| report.lab.clone())
+                .map(|report| (report.jail_generation.clone(), report.lab.clone()))
         });
         let lab = match kept {
             Some(lab) => Some(lab),
             None => match inner.db.load_vm_lab(vm_name.clone()).await {
                 Ok(Some(row)) if row.run_id == target.run_id => {
-                    serde_json::from_str::<VmLabV1>(&row.lab_json).ok()
+                    serde_json::from_str::<VmLabV1>(&row.lab_json)
+                        .ok()
+                        .map(|lab| (row.jail_generation, lab))
                 }
                 Ok(_) => None,
                 Err(error) => {
