@@ -36,7 +36,7 @@ pub fn client_config(pin: u64) -> Result<ClientConfig, Error> {
     let verifier = Arc::new(PinVerifier {
         pin,
         algorithms: provider.signature_verification_algorithms,
-        verified: Mutex::new(None),
+        seen: Mutex::new(Seen::default()),
     });
     Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
@@ -49,9 +49,39 @@ pub fn client_config(pin: u64) -> Result<ClientConfig, Error> {
 struct PinVerifier {
     pin: u64,
     algorithms: WebPkiSupportedAlgorithms,
-    /// The certificate that last matched: the pin costs a third of a second,
-    /// and every new connection to the host shows the same one.
-    verified: Mutex<Option<Vec<u8>>>,
+    /// Certificates already pinned or refused: a pin costs a third of a
+    /// second, every connection to the host shows the same certificate, and
+    /// a stranger answering discovery may show one many times.
+    seen: Mutex<Seen>,
+}
+
+/// The most refused certificates remembered.
+const REFUSED: usize = 64;
+
+#[derive(Debug, Default)]
+struct Seen {
+    matched: Option<Vec<u8>>,
+    refused: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl PinVerifier {
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// `certificate`'s pin. On a multi-thread runtime its worker hands its other
+/// tasks on while the pin is computed, so a join trying many hosts at once
+/// computes their pins side by side instead of in turn.
+fn pin_on_runtime(certificate: &[u8]) -> u64 {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| pin_of(certificate))
+        }
+        _ => pin_of(certificate),
+    }
 }
 
 impl ServerCertVerifier for PinVerifier {
@@ -63,20 +93,33 @@ impl ServerCertVerifier for PinVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let mut verified = self
-            .verified
-            .lock()
-            .map_err(|_| Error::General("pin cache poisoned".into()))?;
-        if verified.as_deref() == Some(end_entity.as_ref()) {
+        let refused =
+            || Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure);
+        {
+            let seen = self.seen();
+            if seen.matched.as_deref() == Some(end_entity.as_ref()) {
+                return Ok(ServerCertVerified::assertion());
+            }
+            if seen
+                .refused
+                .iter()
+                .any(|known| known == end_entity.as_ref())
+            {
+                return Err(refused());
+            }
+        }
+        // Computed without the lock: other hosts' checks go on meanwhile.
+        let matches = pin_on_runtime(end_entity) == self.pin;
+        let mut seen = self.seen();
+        if matches {
+            seen.matched = Some(end_entity.to_vec());
             return Ok(ServerCertVerified::assertion());
         }
-        if pin_of(end_entity) != self.pin {
-            return Err(Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            ));
+        if seen.refused.len() >= REFUSED {
+            seen.refused.pop_front();
         }
-        *verified = Some(end_entity.to_vec());
-        Ok(ServerCertVerified::assertion())
+        seen.refused.push_back(end_entity.to_vec());
+        Err(refused())
     }
 
     fn verify_tls12_signature(

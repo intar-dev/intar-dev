@@ -394,6 +394,9 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                                     other,
                                                     Some(
                                                         Command::LoadCatalog
+                                                            // Preparing a workshop waits for the lab; it
+                                                            // does not end it.
+                                                            | Command::Workshop(WorkshopCall::Host { .. })
                                                             | Command::ReadRun { .. }
                                                             | Command::Restore
                                                             | Command::CheckUpdate
@@ -583,15 +586,13 @@ fn remove(hosting: Option<&crate::workshop::Hosting>, attendee: &str) -> Event {
     let Some(served) = hosting else {
         return Event::Failed("This app hosts no workshop.".to_owned());
     };
-    match served.remove(attendee) {
-        Ok(()) => Event::Roster(crate::workshop::roster(
-            &served
-                .workshop
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )),
-        Err(reason) => Event::Failed(reason),
-    }
+    served.remove(attendee);
+    Event::Roster(crate::workshop::roster(
+        &served
+            .workshop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    ))
 }
 
 /// The task that keeps the host's shell reachable; it stops when dropped.

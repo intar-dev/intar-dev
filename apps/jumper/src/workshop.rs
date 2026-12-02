@@ -164,7 +164,7 @@ pub struct Hosting {
     pub address: SocketAddr,
     pub workshop: Arc<Mutex<Workshop>>,
     relays: Arc<Relays>,
-    roster: PathBuf,
+    saver: abydos::host::Saver,
     /// What the host's shell logs in with; every attendee machine lets it in.
     key: RunKey,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -186,16 +186,13 @@ impl Hosting {
 
     /// Sends `attendee` away: their app is signed out of the workshop at its
     /// next call, and a restarted host does not take them back.
-    pub fn remove(&self, attendee: &str) -> Result<(), String> {
-        let mut workshop = self
-            .workshop
+    pub fn remove(&self, attendee: &str) {
+        self.workshop
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        workshop.remove(attendee);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(attendee);
         self.relays.forget(attendee);
-        abydos::host::write_roster(&workshop, &self.roster).map_err(|error| {
-            format!("They are sent away, but would come back if the app restarts: {error}")
-        })
+        self.saver.changed();
     }
 }
 
@@ -282,7 +279,7 @@ async fn host_in(
         identity,
         workshop,
         blobs,
-        roster: Some(roster.clone()),
+        roster: Some(roster),
     };
     let (started, served) = tokio::sync::oneshot::channel();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -316,14 +313,19 @@ async fn host_in(
                 if let Some(discovery) = discovery {
                     tokio::spawn(abydos::discovery::answer(discovery, port));
                 }
-                let shared = (port, running.workshop.clone(), running.relays.clone());
+                let shared = (
+                    port,
+                    running.workshop.clone(),
+                    running.relays.clone(),
+                    running.saver(),
+                );
                 if started.send(Ok(shared)).is_ok() {
                     let _ = stopped.await;
                 }
-                running.task.abort();
+                running.stop().await;
             });
         })?;
-    let (port, workshop, relays) = served
+    let (port, workshop, relays, saver) = served
         .await
         .map_err(|_| std::io::Error::other("the workshop's server did not start"))??;
     let _ = std::fs::write(&remembered, port.to_string());
@@ -332,7 +334,7 @@ async fn host_in(
         address: SocketAddr::new(local_address().unwrap_or([127, 0, 0, 1].into()), port),
         workshop,
         relays,
-        roster,
+        saver,
         key,
         stop: Some(stop),
     })
@@ -584,7 +586,7 @@ mod tests {
 
     /// Called from inside a runtime, as the engine calls it: the server's own
     /// runtime starts on its own thread, and an attendee joins it.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_host_serves_from_inside_the_engines_runtime() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("dir");

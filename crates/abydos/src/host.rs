@@ -74,7 +74,8 @@ pub struct HostOptions {
     pub roster: Option<PathBuf>,
 }
 
-/// A running host. Dropping it does not stop the server; abort `task`.
+/// A running host. Dropping it does not stop the server: [`Running::stop`]
+/// does, and writes the roster a last time.
 pub struct Running {
     pub address: SocketAddr,
     /// The workshop as it changes, for the host's roster.
@@ -82,6 +83,33 @@ pub struct Running {
     /// The attendees' idle connections, for the host's shell.
     pub relays: Arc<Relays>,
     pub task: tokio::task::JoinHandle<()>,
+    host: Arc<Host>,
+}
+
+impl Running {
+    /// What tells the server that the roster changed outside a request.
+    pub fn saver(&self) -> Saver {
+        Saver(self.host.clone())
+    }
+
+    /// Stops serving, then writes the roster as it is now.
+    pub async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        self.host.changed();
+        self.host.flush().await;
+    }
+}
+
+/// Marks the roster for the server's next write: the server is its only
+/// writer, so a change made beside it is never written over by an older copy.
+#[derive(Clone)]
+pub struct Saver(Arc<Host>);
+
+impl Saver {
+    pub fn changed(&self) {
+        self.0.changed();
+    }
 }
 
 struct Host {
@@ -91,6 +119,11 @@ struct Host {
     roster: Option<PathBuf>,
     /// The roster changed since it was last written.
     dirty: std::sync::atomic::AtomicBool,
+    /// Each copy of the roster's number, in the order they were taken, and
+    /// the newest one written: a write never replaces a newer one, even from
+    /// a flush cancelled after its copy was taken.
+    copies: std::sync::atomic::AtomicU64,
+    written: Arc<Mutex<u64>>,
     doors: Mutex<Doors>,
     relays: Arc<Relays>,
 }
@@ -150,11 +183,6 @@ impl Doors {
     }
 }
 
-/// Writes `workshop`'s roster to `path`, whole or not at all.
-pub fn write_roster(workshop: &Workshop, path: &std::path::Path) -> std::io::Result<()> {
-    write_private(path, &workshop.save().map_err(std::io::Error::other)?)
-}
-
 /// Writes `bytes` to `path` whole, readable by this user only: a roster
 /// holds every attendee's refresh token.
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -195,10 +223,30 @@ impl Host {
         if !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
-        let Ok(bytes) = self.workshop().save() else {
+        let (copy, bytes) = {
+            let workshop = self.workshop();
+            let copy = self
+                .copies
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            (copy, workshop.save())
+        };
+        let Ok(bytes) = bytes else {
             return;
         };
-        let written = tokio::task::spawn_blocking(move || write_private(&path, &bytes)).await;
+        let newest = self.written.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let mut newest = newest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *newest >= copy {
+                return Ok(());
+            }
+            write_private(&path, &bytes)?;
+            *newest = copy;
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
         if !matches!(written, Ok(Ok(()))) {
             // Tried again at the next tick.
             self.changed();
@@ -269,17 +317,20 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
         blobs: options.blobs,
         roster: options.roster,
         dirty: std::sync::atomic::AtomicBool::new(false),
+        copies: std::sync::atomic::AtomicU64::new(0),
+        written: Arc::new(Mutex::new(0)),
         doors: Mutex::new(Doors::default()),
         relays: relays.clone(),
     });
     let app = router(host.clone());
+    let saving_host = host.clone();
     let tls = TlsListener::start(listener, TlsAcceptor::from(Arc::new(config)), address);
     let task = tokio::spawn(async move {
         let saving = async {
             let mut tick = tokio::time::interval(SAVE_EVERY);
             loop {
                 tick.tick().await;
-                host.flush().await;
+                saving_host.flush().await;
             }
         };
         tokio::select! {
@@ -292,6 +343,7 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
         workshop,
         relays,
         task,
+        host,
     })
 }
 

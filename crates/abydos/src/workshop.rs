@@ -77,6 +77,9 @@ pub struct Attendee {
     refresh_token: String,
     #[serde(skip)]
     access_token: Option<String>,
+    /// When the access token was issued: it works for [`ACCESS_SECONDS`].
+    #[serde(skip)]
+    access_issued_ms: u64,
     pub joined_at_ms: u64,
     pub last_seen_ms: u64,
     pub run: Option<AttendeeRun>,
@@ -165,6 +168,7 @@ impl Workshop {
                 name,
                 refresh_token: random_token()?,
                 access_token: None,
+                access_issued_ms: 0,
                 joined_at_ms: now,
                 last_seen_ms: now,
                 run: None,
@@ -194,6 +198,7 @@ impl Workshop {
             .get_mut(id)
             .ok_or_else(|| Refusal::not_found("attendee"))?;
         attendee.access_token = Some(access.clone());
+        attendee.access_issued_ms = now_ms();
         Ok(Issued {
             access_token: access,
             refresh_token: attendee.refresh_token.clone(),
@@ -206,13 +211,15 @@ impl Workshop {
         self.attendees.remove(id).is_some()
     }
 
-    /// The attendee whose access token this is, marked as seen now.
+    /// The attendee whose access token this is, while it lasts, marked as
+    /// seen now. An expired one is refreshed by the attendee's app.
     pub fn caller(&mut self, access_token: &str) -> Option<String> {
-        let attendee = self
-            .attendees
-            .values_mut()
-            .find(|attendee| attendee.access_token.as_deref() == Some(access_token))?;
-        attendee.last_seen_ms = now_ms();
+        let now = now_ms();
+        let attendee = self.attendees.values_mut().find(|attendee| {
+            attendee.access_token.as_deref() == Some(access_token)
+                && now.saturating_sub(attendee.access_issued_ms) < ACCESS_SECONDS * 1000
+        })?;
+        attendee.last_seen_ms = now;
         Some(attendee.id.clone())
     }
 
@@ -876,6 +883,13 @@ pub(crate) mod tests {
         restarted.restore(&saved).expect("restore");
         // The access token is gone; the refresh token brings the attendee back.
         assert_eq!(restarted.caller(&issued.access_token), None);
+        let fresh = restarted.refresh(&issued.refresh_token).expect("refresh");
+        assert_eq!(restarted.caller(&fresh.access_token), Some(id.clone()));
+        // An access token lasts an hour, as the token answer says.
+        if let Some(attendee) = restarted.attendees.get_mut(&id) {
+            attendee.access_issued_ms = 0;
+        }
+        assert_eq!(restarted.caller(&fresh.access_token), None);
         let fresh = restarted.refresh(&issued.refresh_token).expect("refresh");
         assert_eq!(restarted.caller(&fresh.access_token), Some(id.clone()));
         // The refresh token stays, so a roster saved before a refresh still
