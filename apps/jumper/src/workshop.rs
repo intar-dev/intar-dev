@@ -94,7 +94,16 @@ pub fn roster(workshop: &Workshop) -> Vec<RosterRow> {
 
 /// The roster as CSV, for the host to keep after the workshop.
 pub fn roster_csv(rows: &[RosterRow]) -> String {
-    let field = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    let field = |text: &str| {
+        // An attendee picks their name: one a spreadsheet would run as a
+        // formula is kept as text.
+        let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            format!("'{text}")
+        } else {
+            text.to_owned()
+        };
+        format!("\"{}\"", text.replace('"', "\"\""))
+    };
     let mut csv = String::from("name,lecture,tasks passed,tasks,solved\n");
     for row in rows {
         csv.push_str(&format!(
@@ -168,6 +177,8 @@ pub struct Hosting {
     /// What the host's shell logs in with; every attendee machine lets it in.
     key: RunKey,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Answered once the server has stopped and written its roster.
+    stopped: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl Hosting {
@@ -193,6 +204,19 @@ impl Hosting {
             .remove(attendee);
         self.relays.forget(attendee);
         self.saver.changed();
+    }
+}
+
+impl Hosting {
+    /// Stops serving and waits until the roster is written, so a hosting of
+    /// the same course that follows starts from it.
+    pub async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(stopped) = self.stopped.take() {
+            let _ = stopped.await;
+        }
     }
 }
 
@@ -283,6 +307,7 @@ async fn host_in(
     };
     let (started, served) = tokio::sync::oneshot::channel();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
         .name("jumper-workshop".into())
         .spawn(move || {
@@ -323,6 +348,7 @@ async fn host_in(
                     let _ = stopped.await;
                 }
                 running.stop().await;
+                let _ = done.send(());
             });
         })?;
     let (port, workshop, relays, saver) = served
@@ -337,6 +363,7 @@ async fn host_in(
         saver,
         key,
         stop: Some(stop),
+        stopped: Some(finished),
     })
 }
 
@@ -597,6 +624,7 @@ mod tests {
             }]}
         }))
         .expect("bundle");
+        let bundle_again = bundle.clone();
         let hosting = host_in(dir.path().join("course"), dir.path().join("oci"), bundle)
             .await
             .expect("host");
@@ -617,6 +645,23 @@ mod tests {
             std::fs::read_to_string(dir.path().join("course").join("port")).expect("port"),
             hosting.address.port().to_string()
         );
+        // Hosting it again right after stopping keeps who joined, though the
+        // roster's two seconds were not up.
+        hosting.stop().await;
+        let again = host_in(
+            dir.path().join("course"),
+            dir.path().join("oci"),
+            bundle_again,
+        )
+        .await
+        .expect("host again");
+        assert_eq!(
+            roster(&again.workshop.lock().expect("roster"))
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Ada"]
+        );
     }
 
     #[test]
@@ -635,5 +680,17 @@ mod tests {
             roster_csv(&[row]),
             "name,lecture,tasks passed,tasks,solved\n\"Ada \"\"the\"\" Lovelace, Countess\",\"Web\",1,2,false\n"
         );
+        // A name a spreadsheet would run is kept as text.
+        let row = RosterRow {
+            id: "b".into(),
+            name: "=HYPERLINK(\"x\")".into(),
+            shell: false,
+            lecture: None,
+            passed: 0,
+            tasks: 0,
+            solved: false,
+            seen_seconds_ago: 0,
+        };
+        assert!(roster_csv(&[row]).contains("\"'=HYPERLINK(\"\"x\"\")\""));
     }
 }

@@ -119,7 +119,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     if matches!(event, Event::SignedOut) {
                                         channel = None;
                                         // A signed-out app serves no workshop.
-                                        hosting = None;
+                                        stop_hosting(&mut hosting).await;
                                         if let Some((own, _dialer)) = set_aside.take() {
                                             channel = own;
                                             event = Event::LeftWorkshop(Some("The workshop's host ended your place in it.".to_owned()));
@@ -213,7 +213,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     match crate::workshop::prepare(intar, &organization_id, &course_id, &preparing).await {
                                         Ok(bundle) => {
                                             let course = bundle.course.title.clone();
-                                            hosting = None;
+                                            stop_hosting(&mut hosting).await;
                                             match crate::workshop::host(bundle).await {
                                                 Ok(served) => {
                                                     let event = Event::Hosting {
@@ -234,7 +234,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                             WorkshopCall::Shell { attendee } => shell(hosting.as_ref(), attendee).await,
                             WorkshopCall::Remove { attendee } => remove(hosting.as_ref(), &attendee),
                             WorkshopCall::StopHosting => {
-                                hosting = None;
+                                stop_hosting(&mut hosting).await;
                                 Event::HostingStopped
                             }
                             WorkshopCall::Join { code, name, address } if hosting.is_none() => {
@@ -306,7 +306,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         channel = None;
                         // A signed-out app serves no workshop: the next account
                         // would see this one's code and roster.
-                        hosting = None;
+                        stop_hosting(&mut hosting).await;
                         local.stop().await;
                         // The host ended the workshop's sign-in, not the app's own.
                         if let Some((own, _dialer)) = set_aside.take() {
@@ -386,7 +386,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                             Some(Command::Workshop(WorkshopCall::Shell { attendee })) => shell(hosting.as_ref(), attendee).await,
                                             Some(Command::Workshop(WorkshopCall::Remove { attendee })) => remove(hosting.as_ref(), &attendee),
                                             Some(Command::Workshop(WorkshopCall::StopHosting)) => {
-                                                hosting = None;
+                                                stop_hosting(&mut hosting).await;
                                                 Event::HostingStopped
                                             }
                                             other => {
@@ -552,6 +552,13 @@ async fn run_event(
         // A run the server has closed is still the run to show.
         Err(Error::Refused { run: Some(run), .. }) => Event::Run(*run),
         Err(error) => failed(error),
+    }
+}
+
+/// Stops the workshop this app serves, if any, once its roster is written.
+async fn stop_hosting(hosting: &mut Option<crate::workshop::Hosting>) {
+    if let Some(served) = hosting.take() {
+        served.stop().await;
     }
 }
 

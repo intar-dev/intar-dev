@@ -61,6 +61,8 @@ const MAX_CONNECTIONS_PER_PEER: usize = 32;
 const MAX_BODY: usize = 512 * 1024;
 /// A TLS handshake that takes longer is dropped.
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// How long requests under way get to finish when the host stops.
+const DRAIN: Duration = Duration::from_secs(5);
 /// How often a changed roster is written.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
@@ -84,6 +86,7 @@ pub struct Running {
     pub relays: Arc<Relays>,
     pub task: tokio::task::JoinHandle<()>,
     host: Arc<Host>,
+    closing: Arc<tokio::sync::Notify>,
 }
 
 impl Running {
@@ -92,10 +95,14 @@ impl Running {
         Saver(self.host.clone())
     }
 
-    /// Stops serving, then writes the roster as it is now.
-    pub async fn stop(self) {
-        self.task.abort();
-        let _ = self.task.await;
+    /// Stops serving, then writes the roster as it is now. Requests under
+    /// way get [`DRAIN`] to finish first, so what they answered is written.
+    pub async fn stop(mut self) {
+        self.closing.notify_one();
+        if tokio::time::timeout(DRAIN, &mut self.task).await.is_err() {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
         self.host.changed();
         self.host.flush().await;
     }
@@ -324,6 +331,8 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
     });
     let app = router(host.clone());
     let saving_host = host.clone();
+    let closing = Arc::new(tokio::sync::Notify::new());
+    let closed = closing.clone();
     let tls = TlsListener::start(listener, TlsAcceptor::from(Arc::new(config)), address);
     let task = tokio::spawn(async move {
         let saving = async {
@@ -334,7 +343,10 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
             }
         };
         tokio::select! {
-            _ = axum::serve(tls, app.into_make_service_with_connect_info::<Peer>()) => {}
+            // Closing takes no new connections and lets requests under way
+            // finish; idle connections close, and relays are no requests.
+            _ = axum::serve(tls, app.into_make_service_with_connect_info::<Peer>())
+                .with_graceful_shutdown(async move { closed.notified().await }) => {}
             () = saving => {}
         }
     });
@@ -344,6 +356,7 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
         relays,
         task,
         host,
+        closing,
     })
 }
 
