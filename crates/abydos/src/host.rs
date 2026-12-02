@@ -10,9 +10,11 @@
 //! its run names.
 
 use std::collections::HashMap;
+use std::future::Future as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -61,6 +63,15 @@ const MAX_CONNECTIONS_PER_PEER: usize = 32;
 const MAX_BODY: usize = 512 * 1024;
 /// A TLS handshake that takes longer is dropped.
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// How long a connection may stay open without showing an attendee's token.
+/// Idle ones from someone without the code would otherwise hold every place
+/// under the caps; an attendee's connections, the relay among them, show
+/// their token with their first request.
+const UNTRUSTED: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(30)
+};
 /// How long requests under way get to finish when the host stops.
 const DRAIN: Duration = Duration::from_secs(5);
 /// How often a changed roster is written.
@@ -398,6 +409,7 @@ fn router(host: Arc<Host>) -> axum::Router {
         .route("/v2/{*path}", get(blob))
         .route(crate::relay::PATH, get(relay))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(axum::middleware::from_fn_with_state(host.clone(), trust))
         .with_state(host)
 }
 
@@ -438,7 +450,7 @@ struct Join {
 
 async fn join(
     State(host): State<Arc<Host>>,
-    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    ConnectInfo(Peer { ip: peer, .. }): ConnectInfo<Peer>,
     Json(body): Json<Join>,
 ) -> Response {
     let mut doors = host
@@ -725,19 +737,43 @@ async fn blob(
 }
 
 /// The address a request came from.
-#[derive(Clone, Copy, Debug)]
-struct Peer(IpAddr);
+#[derive(Clone, Debug)]
+struct Peer {
+    ip: IpAddr,
+    /// Its connection showed an attendee's token.
+    trusted: Arc<AtomicBool>,
+}
 
 impl Connected<axum::serve::IncomingStream<'_, TlsListener>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Peer {
-        Peer(stream.remote_addr().ip())
+        Peer {
+            ip: stream.remote_addr().ip(),
+            trusted: stream.io().trusted.clone(),
+        }
     }
 }
 
-/// A TLS connection that holds its places under the caps until it closes.
+/// Marks the connection of a request with an attendee's token as trusted:
+/// it may then stay open, idle, for as long as it likes.
+async fn trust(
+    State(host): State<Arc<Host>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !peer.trusted.load(Ordering::Acquire) && host.caller(request.headers()).is_ok() {
+        peer.trusted.store(true, Ordering::Release);
+    }
+    next.run(request).await
+}
+
+/// A TLS connection that holds its places under the caps until it closes,
+/// and is closed [`UNTRUSTED`] after it opened unless it was trusted by then.
 struct Conn {
     tls: TlsStream<tokio::net::TcpStream>,
     _places: [OwnedSemaphorePermit; 2],
+    trusted: Arc<AtomicBool>,
+    deadline: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl AsyncRead for Conn {
@@ -746,7 +782,11 @@ impl AsyncRead for Conn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.tls).poll_read(cx, buf)
+        let this = &mut *self;
+        if !this.trusted.load(Ordering::Acquire) && this.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
+        Pin::new(&mut this.tls).poll_read(cx, buf)
     }
 }
 
@@ -797,7 +837,12 @@ impl TlsListener {
         let mut peers: HashMap<IpAddr, Arc<Semaphore>> = HashMap::new();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, peer)) = listener.accept().await else {
+                // The server stopped taking connections: so does the port.
+                let accepted = tokio::select! {
+                    () = sender.closed() => return,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((stream, peer)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
@@ -819,6 +864,8 @@ impl TlsListener {
                         let conn = Conn {
                             tls,
                             _places: [own, all],
+                            trusted: Arc::new(AtomicBool::new(false)),
+                            deadline: Box::pin(tokio::time::sleep(UNTRUSTED)),
                         };
                         let _ = sender.send((conn, peer)).await;
                     }
@@ -836,7 +883,7 @@ impl axum::serve::Listener for TlsListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.accepted.recv().await {
             Some(accepted) => accepted,
-            // The acceptor's task never ends while the listener lives.
+            // The acceptor's task ends only once this listener is gone.
             None => std::future::pending().await,
         }
     }
@@ -876,6 +923,40 @@ mod tests {
         }
         assert!(!doors.seat_free(attendee, |_| true));
         assert!(doors.seat_free(attendee, |id| id != "a0"));
+    }
+
+    /// A connection that never shows a token is closed, and gives its
+    /// places under the caps back.
+    #[tokio::test]
+    async fn a_silent_connection_is_closed() {
+        use tokio::io::AsyncReadExt as _;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let identity = HostIdentity::generate().expect("identity");
+        let pin = identity.invite().pin;
+        let blobs = tempfile::tempdir().expect("blobs");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("listen");
+        let running = serve(
+            listener,
+            HostOptions {
+                identity,
+                workshop: Workshop::new(crate::workshop::tests::bundle()),
+                blobs: blobs.path().to_owned(),
+                roster: None,
+            },
+        )
+        .expect("serve");
+        let tcp = tokio::net::TcpStream::connect(running.address)
+            .await
+            .expect("connect");
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            crate::tls::client_config(pin).expect("tls"),
+        ));
+        let name = rustls::pki_types::ServerName::try_from("workshop").expect("name");
+        let mut tls = connector.connect(name, tcp).await.expect("handshake");
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(UNTRUSTED * 5, tls.read(&mut byte)).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+        running.stop().await;
     }
 
     #[test]
