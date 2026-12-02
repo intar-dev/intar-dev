@@ -136,6 +136,10 @@ pub struct CatalogCourseV1 {
     /// Lectures unlock in order.
     pub sequential: bool,
     pub lectures: Vec<CatalogLectureV1>,
+    /// The learner may host this course's lectures as a workshop: a public
+    /// course, or one of an organization they own or administer.
+    #[serde(default)]
+    pub hostable: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -348,17 +352,27 @@ pub struct LocalReplayPartV1 {
     pub size_bytes: Option<u64>,
 }
 
-/// `GET /api/local/workshop?organizationId=&courseId=&arch=`: one of an
-/// organization's own courses, for an admin of it to host as a workshop on
-/// a local network (`crates/abydos`). Fetching it lets the caller pull the
-/// digests it names until `expires_at_unix_ms`.
+/// `POST /api/local/workshop`: the lectures a host picked, from the public
+/// catalog or of organizations they administer, as one course to host as a
+/// workshop on a local network (`crates/abydos`). Fetching it lets the
+/// caller pull the digests it names until `expires_at_unix_ms`; it is kept
+/// on disk, so the workshop can be hosted again without a network.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopBundleV1 {
     pub protocol: u16,
-    pub organization_id: String,
     pub expires_at_unix_ms: u64,
     pub course: WorkshopCourseV1,
+}
+
+/// One lecture a host picks for a workshop, as the catalog names it.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkshopPickV1 {
+    /// The catalog's organization; `None` for the public catalog.
+    pub organization_id: Option<String>,
+    pub course_id: String,
+    pub lecture_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -376,6 +390,9 @@ pub struct WorkshopLectureV1 {
     pub lecture_id: String,
     pub title: String,
     pub body_markdown: String,
+    /// The course it was picked from.
+    #[serde(default)]
+    pub course_title: String,
     /// Absent on a lecture without a lab, and on one whose images are not built.
     pub lab: Option<WorkshopLabV1>,
     /// The lecture has a lab whose images are not built for this processor yet.

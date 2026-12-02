@@ -20,7 +20,10 @@ use gpui::{
     rgb, size,
 };
 use gpui_platform::application;
-use state::{Command, Event, History, Learn, MachineStatus, Screen, State, WorkshopCall};
+use state::{
+    Command, Event, History, Learn, MachineStatus, Screen, State, WORKSHOP_MAX_LECTURES,
+    WorkshopCall,
+};
 use subspace::contract::{CatalogCourseV1, CatalogLectureV1, LocalRunV1};
 use tokio::sync::mpsc::UnboundedSender;
 use ui::kit::{self, Kind, Size};
@@ -50,6 +53,8 @@ struct Jumper {
     /// A workshop's six words, the attendee's name, and the host's address
     /// when the network does not find it.
     invite: [Entity<TextInput>; 3],
+    /// The title of the next workshop to prepare.
+    workshop_title: Entity<TextInput>,
     /// A join was asked for; the button says so until the next event.
     joining: bool,
     /// The roster was copied; the button says so until the next event.
@@ -143,8 +148,10 @@ impl Jumper {
             ("Host address, if it is not found", 3),
         ]
         .map(|(placeholder, tab)| cx.new(|cx| TextInput::new(placeholder, false, tab, cx)));
+        let workshop_title = cx.new(|cx| TextInput::new("Workshop title", false, 4, cx));
         let mut subscriptions = vec![
             cx.observe(&search, |_, _, cx| cx.notify()),
+            cx.observe(&workshop_title, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, window, cx| theme::apply(window, cx)),
         ];
         subscriptions.extend(
@@ -164,6 +171,7 @@ impl Jumper {
             replay: None,
             search,
             invite,
+            workshop_title,
             joining: false,
             exported: false,
             ending: false,
@@ -674,6 +682,8 @@ impl Jumper {
                                 this.state.screen = Screen::Join;
                             })),
                     )
+                    // A workshop prepared before is hosted without a sign-in.
+                    .children(self.saved_workshops(p, cx))
             }
             Screen::Join => {
                 let join = kit::button(
@@ -801,12 +811,17 @@ impl Jumper {
             Kind::Outline,
             Size::Medium,
             None,
-            "Back to catalog",
+            "Back",
             None,
         );
         let back = Self::on_click(back, cx, |this, _| {
             this.state.error = None;
-            this.state.screen = Screen::Catalog;
+            // Hosting a kept workshop needs no sign-in: back to where it came from.
+            this.state.screen = if this.state.catalog.is_empty() {
+                Screen::SignedOut
+            } else {
+                Screen::Catalog
+            };
         });
         let column = match (&self.state.hosting, self.state.preparing) {
             (None, Some((done, total))) => column
@@ -831,7 +846,7 @@ impl Jumper {
                     },
                 )),
             (None, None) => column
-                .child(kit::feature(p, "The workshop is not served"))
+                .child(self.workshop_picker(p, cx))
                 .child(div().flex().child(back)),
             (Some(hosting), _) => {
                 let copy = kit::button(
@@ -999,6 +1014,211 @@ impl Jumper {
                 column.children(self.state.error.clone().map(|error| kit::failure(p, error))),
             ),
         )
+    }
+
+    /// The workshops prepared on this computer, to host again or delete.
+    fn saved_workshops(&self, p: &Palette, cx: &Context<Self>) -> Option<Div> {
+        if self.state.saved.is_empty() {
+            return None;
+        }
+        let action = |id: (&'static str, usize), word: &'static str, color: u32| {
+            let (name, position) = id;
+            div()
+                .id(id)
+                .debug_selector(move || format!("{name}-{position}"))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(rgb(color))
+                .child(word)
+        };
+        let rows: Vec<_> = self
+            .state
+            .saved
+            .iter()
+            .enumerate()
+            .map(|(position, saved)| {
+                let id = saved.id.clone();
+                let host = Self::on_click(
+                    action(("host-saved", position), "Host", p.brand_text),
+                    cx,
+                    move |this, _| {
+                        if let Some(host) = this.state.host_saved(&id) {
+                            this.send(host);
+                        }
+                    },
+                );
+                let id = saved.id.clone();
+                let forget = Self::on_click(
+                    action(("forget-saved", position), "Delete", p.muted),
+                    cx,
+                    move |this, _| {
+                        this.state.error = None;
+                        this.send(Command::Workshop(WorkshopCall::Forget { id: id.clone() }));
+                    },
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py(px(13.))
+                    .when(position > 0, |row| row.border_t_1())
+                    .border_color(rgb(p.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(kit::card_title(p, saved.title.clone()))
+                            .child(kit::meta(p, format!("{} lectures", saved.lectures))),
+                    )
+                    .child(host)
+                    .child(forget)
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(kit::label(p, "Prepared on this computer"))
+                .child(kit::card(p).children(rows)),
+        )
+    }
+
+    /// Picking lectures for a new workshop, beside the ones kept.
+    fn workshop_picker(&self, p: &Palette, cx: &Context<Self>) -> Div {
+        let column = div()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(kit::feature(p, "Host a workshop"))
+                    .child(kit::lede(
+                        p,
+                        "Pick lectures from the courses you may host. Preparing downloads them and every image their labs boot from, once; after that the workshop runs on this network alone, without internet.",
+                    )),
+            )
+            .children(self.saved_workshops(p, cx));
+        if self.state.catalog.is_empty() {
+            return column.child(kit::support(p, "Sign in to prepare a new workshop."));
+        }
+        let courses: Vec<_> = self
+            .state
+            .catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, course)| course.hostable)
+            .map(|(at, course)| {
+                let rows: Vec<_> = course
+                    .lectures
+                    .iter()
+                    .enumerate()
+                    .map(|(index, lecture)| {
+                        let ready = lecture.state != "waiting_for_scenario";
+                        let (glyph, color) = if self.state.picked(at, index) {
+                            ("check-circle", p.accent)
+                        } else {
+                            ("circle", p.disabled)
+                        };
+                        let kind = match (&lecture.scenario_id, ready) {
+                            (None, _) => "Reading",
+                            (Some(_), true) => "Lab",
+                            (Some(_), false) => "Not ready yet",
+                        };
+                        let row = div()
+                            .id(("pick", at * 1000 + index))
+                            .debug_selector(move || format!("pick-{at}-{index}"))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py(px(11.))
+                            .when(index > 0, |row| row.border_t_1())
+                            .border_color(rgb(p.border))
+                            .child(kit::icon(glyph, 16., color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(kit::card_title(p, lecture.title.clone())),
+                            )
+                            .child(kit::label(p, kind).text_color(rgb(p.disabled)));
+                        if !ready {
+                            return row.opacity(0.5);
+                        }
+                        let hover = p.bg;
+                        Self::on_click(
+                            row.cursor_pointer()
+                                .hover(move |style| style.bg(rgb(hover))),
+                            cx,
+                            move |this, _| this.state.toggle_pick(at, index),
+                        )
+                    })
+                    .collect();
+                let name = match &course.organization_name {
+                    Some(organization) => format!("{} \u{b7} {organization}", course.title),
+                    None => course.title.clone(),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(kit::label(p, name))
+                    .child(kit::card(p).children(rows))
+            })
+            .collect();
+        let picked = self.state.picks.len();
+        let prepare = if picked == 0 {
+            kit::inert_button(
+                p,
+                "prepare-workshop",
+                Kind::Primary,
+                Size::Large,
+                None,
+                "Prepare and host",
+                None,
+            )
+        } else {
+            Self::on_click(
+                kit::button(
+                    p,
+                    "prepare-workshop",
+                    Kind::Primary,
+                    Size::Large,
+                    None,
+                    "Prepare and host",
+                    None,
+                ),
+                cx,
+                |this, cx| {
+                    let title = this.workshop_title.read(cx).text().to_owned();
+                    if let Some(prepare) = this.state.prepare_workshop(&title) {
+                        this.send(prepare);
+                    }
+                },
+            )
+        };
+        column
+            .child(self.workshop_title.clone())
+            .children(courses)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(prepare)
+                    .child(kit::meta(
+                        p,
+                        format!("{picked} of at most {WORKSHOP_MAX_LECTURES} lectures picked"),
+                    )),
+            )
     }
 
     fn catalog(&self, p: &Palette, cx: &Context<Self>) -> Div {
@@ -1183,31 +1403,19 @@ impl Jumper {
                             .child(kit::page(p, course.title.clone()))
                             .child(kit::meta(p, facts.join(" · "))),
                     )
-                    .when(
-                        course.organization_id.is_some() && self.state.attending.is_none(),
-                        |header| {
-                            let label =
-                                if self.state.hosting.is_some() || self.state.preparing.is_some() {
-                                    "Workshop"
-                                } else {
-                                    "Host workshop"
-                                };
-                            let host = kit::button(
-                                p,
-                                "host",
-                                Kind::Outline,
-                                Size::Medium,
-                                None,
-                                label,
-                                None,
-                            );
-                            header.child(Self::on_click(host, cx, |this, _| {
-                                if let Some(host) = this.state.host_course() {
-                                    this.send(host);
-                                }
-                            }))
-                        },
-                    )
+                    .when(self.state.attending.is_none(), |header| {
+                        let label =
+                            if self.state.hosting.is_some() || self.state.preparing.is_some() {
+                                "Workshop"
+                            } else {
+                                "New workshop"
+                            };
+                        let host =
+                            kit::button(p, "host", Kind::Outline, Size::Medium, None, label, None);
+                        header.child(Self::on_click(host, cx, |this, _| {
+                            this.state.open_workshops()
+                        }))
+                    })
                     .child(div().w(px(260.)).child(self.search.clone())),
             )
             .children(self.state.error.clone().map(|error| kit::failure(p, error)))
@@ -2158,6 +2366,7 @@ mod tests {
             body_markdown: String::new(),
             sequential: true,
             lectures: vec![lecture(state)],
+            hostable: true,
         }]
     }
 
@@ -2278,6 +2487,53 @@ mod tests {
         assert_eq!(
             heard.try_recv().ok(),
             Some(Command::Workshop(WorkshopCall::StopHosting))
+        );
+    }
+
+    #[gpui::test]
+    fn a_host_picks_lectures_and_hosts_a_kept_workshop(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.catalog = catalog("available");
+        state.screen = Screen::Host;
+        state.saved = vec![crate::state::SavedWorkshop {
+            id: "w1".into(),
+            title: "Friday".into(),
+            lectures: 2,
+        }];
+        let (_view, cx, mut heard) = open(cx, state);
+        // Nothing picked, nothing prepared.
+        click(cx, "prepare-workshop");
+        assert!(heard.try_recv().is_err());
+        click(cx, "pick-0-0");
+        click(cx, "prepare-workshop");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::Prepare {
+                title: String::new(),
+                picks: vec![subspace::contract::WorkshopPickV1 {
+                    organization_id: None,
+                    course_id: "c".into(),
+                    lecture_id: "l".into(),
+                }],
+            }))
+        );
+        // A kept workshop is hosted from the signed-out screen too.
+        let mut state = State::default();
+        state.screen = Screen::SignedOut;
+        state.saved = vec![crate::state::SavedWorkshop {
+            id: "w1".into(),
+            title: "Friday".into(),
+            lectures: 2,
+        }];
+        let (view, cx, mut heard) = open(cx, state);
+        click(cx, "host-saved-0");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::Host { id: "w1".into() }))
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.screen.clone()),
+            Screen::Host
         );
     }
 

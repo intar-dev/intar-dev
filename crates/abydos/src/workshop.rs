@@ -258,7 +258,8 @@ impl Workshop {
                 CatalogLectureV1 {
                     lecture_id: lecture.lecture_id.clone(),
                     title: lecture.title.clone(),
-                    summary: String::new(),
+                    // Where the host picked it from.
+                    summary: lecture.course_title.clone(),
                     category: String::new(),
                     tags: Vec::new(),
                     difficulty: None,
@@ -280,6 +281,7 @@ impl Workshop {
                 body_markdown: course.body_markdown.clone(),
                 sequential: false,
                 lectures,
+                hostable: false,
             }],
         })
     }
@@ -628,7 +630,6 @@ pub(crate) mod tests {
         };
         WorkshopBundleV1 {
             protocol: 1,
-            organization_id: "org".into(),
             expires_at_unix_ms: u64::MAX,
             course: WorkshopCourseV1 {
                 course_id: "course".into(),
@@ -639,6 +640,7 @@ pub(crate) mod tests {
                         lecture_id: "intro".into(),
                         title: "Intro".into(),
                         body_markdown: "Read me.".into(),
+                        course_title: "Course".into(),
                         lab: None,
                         waiting: false,
                     },
@@ -646,6 +648,7 @@ pub(crate) mod tests {
                         lecture_id: "web".into(),
                         title: "Web".into(),
                         body_markdown: String::new(),
+                        course_title: "Course".into(),
                         lab: Some(WorkshopLabV1 {
                             scenario_id: "acme/web".into(),
                             rev: "r1".into(),

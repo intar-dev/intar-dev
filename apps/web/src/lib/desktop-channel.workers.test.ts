@@ -450,6 +450,15 @@ describe("the desktop channel", () => {
     expect((await catalog()).lectures.map((lecture) => [lecture.scenarioId, lecture.organizationId]).sort())
       .toEqual([["acme/secret", "org-1"], ["intar/web", null]]);
     expect((await catalog(await token("theirs", STRANGER))).lectures.map((lecture) => lecture.scenarioId)).toEqual(["intar/web"]);
+    // A member may host the public course as a workshop; an admin also the organization's.
+    const hostable = async () => {
+      const body = await (await localCatalogRequest(call(mine, {}, "/api/local/catalog"))).json() as {
+        courses: Array<{ organizationId: string | null; hostable: boolean }> };
+      return body.courses.map((course) => [course.organizationId, course.hostable]).sort();
+    };
+    expect(await hostable()).toEqual([[null, true], ["org-1", false]]);
+    await env.DB.prepare("UPDATE member SET role = 'admin' WHERE id = 'm1'").run();
+    expect(await hostable()).toEqual([[null, true], ["org-1", true]]);
   });
 
   it("answers the guest's intar command for its learner's active local run", async () => {

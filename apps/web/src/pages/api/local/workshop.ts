@@ -3,4 +3,4 @@ import { workshopBundleRequest } from "@/lib/workshop";
 
 export const prerender = false;
 
-export const GET: APIRoute = ({ request }) => workshopBundleRequest(request);
+export const POST: APIRoute = ({ request }) => workshopBundleRequest(request);

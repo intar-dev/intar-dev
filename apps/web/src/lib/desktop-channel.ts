@@ -446,7 +446,19 @@ export async function localCatalogRequest(
       }
     }
   }
-  return jsonResponse({ protocol: DESKTOP_PROTOCOL, courses }, { headers: { "cache-control": "no-store" } });
+  // A course the learner may host as a workshop (`workshop.ts`): a public
+  // one, or one of an organization they own or administer.
+  const administered = await workerEnv.DB.prepare(
+    "SELECT organization_id FROM member WHERE user_id = ?1 AND role IN ('owner', 'admin')",
+  ).bind(caller.userId).all<{ organization_id: string }>();
+  const hosts = new Set(administered.results.map((row) => row.organization_id));
+  return jsonResponse({
+    protocol: DESKTOP_PROTOCOL,
+    courses: courses.map((course) => ({
+      ...course,
+      hostable: !course.organizationId || hosts.has(course.organizationId),
+    })),
+  }, { headers: { "cache-control": "no-store" } });
 }
 
 /**
