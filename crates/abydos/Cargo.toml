@@ -1,0 +1,36 @@
+[package]
+name = "abydos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Workshop mode of the desktop app: the host's local-network server, the six-word invite and pinned TLS."
+
+[dependencies]
+axum = { workspace = true, features = ["form", "http1", "json", "tokio"] }
+base64.workspace = true
+bip39.workspace = true
+intar-contracts = { path = "../intar-contracts" }
+rcgen.workspace = true
+reqwest.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ring.workspace = true
+rustls = { workspace = true, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+subspace = { path = "../subspace" }
+url.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -10,6 +10,7 @@ mod state;
 mod terminal;
 mod ui;
 mod update;
+mod workshop;
 
 use gpui::prelude::*;
 use gpui::{
@@ -19,7 +20,7 @@ use gpui::{
     rgb, size,
 };
 use gpui_platform::application;
-use state::{Command, Event, History, Learn, MachineStatus, Screen, State};
+use state::{Command, Event, History, Learn, MachineStatus, Screen, State, WorkshopCall};
 use subspace::contract::{CatalogCourseV1, CatalogLectureV1, LocalRunV1};
 use tokio::sync::mpsc::UnboundedSender;
 use ui::kit::{self, Kind, Size};
@@ -46,6 +47,13 @@ struct Jumper {
     replay: Option<(String, Entity<ReplayView>)>,
     /// Narrows the lecture list to titles that contain it.
     search: Entity<TextInput>,
+    /// A workshop's six words, the attendee's name, and the host's address
+    /// when the network does not find it.
+    invite: [Entity<TextInput>; 3],
+    /// A join was asked for; the button says so until the next event.
+    joining: bool,
+    /// The roster was copied; the button says so until the next event.
+    exported: bool,
     /// The learner pressed End run and is asked whether they mean it.
     ending: bool,
     /// The learner asked for the full solution and is asked whether they mean it.
@@ -54,6 +62,8 @@ struct Jumper {
     terminal: Option<Entity<TerminalView>>,
     /// The terminal just opened and has not been given the keyboard yet.
     focus_terminal: bool,
+    /// A hosted workshop's shell into an attendee's lab, by the attendee's id.
+    shell: Option<(String, Entity<TerminalView>)>,
     /// The sign-in link was copied; the button says so until the next event.
     copied: bool,
     /// The left button went down on the title bar: a move now drags the window.
@@ -127,10 +137,21 @@ impl Jumper {
     ) -> Self {
         let search =
             cx.new(|cx| TextInput::new("Search lectures", false, 0, cx).with_icon("search"));
-        let subscriptions = vec![
+        let invite = [
+            ("The six words your host shows", 1),
+            ("Your name, as the host sees it", 2),
+            ("Host address, if it is not found", 3),
+        ]
+        .map(|(placeholder, tab)| cx.new(|cx| TextInput::new(placeholder, false, tab, cx)));
+        let mut subscriptions = vec![
             cx.observe(&search, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, window, cx| theme::apply(window, cx)),
         ];
+        subscriptions.extend(
+            invite
+                .iter()
+                .map(|input| cx.observe(input, |_, _, cx| cx.notify())),
+        );
         theme::apply(window, cx);
         // The engine answers with the stored sign-in or with "signed out".
         let _ = commands.send(Command::Restore);
@@ -142,10 +163,14 @@ impl Jumper {
             expanded: Default::default(),
             replay: None,
             search,
+            invite,
+            joining: false,
+            exported: false,
             ending: false,
             confirm_solution: false,
             terminal: None,
             focus_terminal: false,
+            shell: None,
             copied: false,
             moving: false,
             _subscriptions: subscriptions,
@@ -162,6 +187,19 @@ impl Jumper {
             // The terminal is a view of its own; it takes the keyboard when it opens.
             Event::Terminal(terminal, changes) => {
                 self.terminal = Some(cx.new(|cx| TerminalView::new(terminal, changes, cx)));
+                self.focus_terminal = true;
+                cx.notify();
+                return;
+            }
+            Event::Shell {
+                attendee,
+                terminal,
+                changes,
+            } => {
+                self.shell = Some((
+                    attendee,
+                    cx.new(|cx| TerminalView::new(terminal, changes, cx)),
+                ));
                 self.focus_terminal = true;
                 cx.notify();
                 return;
@@ -190,6 +228,14 @@ impl Jumper {
             return;
         }
         self.copied = false;
+        self.joining = false;
+        // The roster refreshes every second, which is long enough to see it.
+        self.exported = false;
+        // The shell belongs to the hosting: it goes with it, and with the
+        // sign-in, so the next account never sees it.
+        if matches!(event, Event::HostingStopped | Event::SignedOut) {
+            self.shell = None;
+        }
         let recap = matches!(event, Event::Recap(_));
         if let Some(next) = self.state.apply(event) {
             self.send(next);
@@ -419,6 +465,9 @@ impl Jumper {
                     .children(course.map(|course| kit::label(p, course).flex_none()))
                     .child(kit::status(color, word))
                     .child(badge)
+                    .when(self.state.host_shells > 0, |bar| {
+                        bar.child(kit::status(p.green, "Host connected"))
+                    })
                     .child(fill)
                     .children(connected)
                     .child(div().w(px(1.)).h(px(18.)).bg(rgb(p.border)))
@@ -473,13 +522,38 @@ impl Jumper {
                     "Sign out",
                     None,
                 );
+                // An attendee has the host's courses and no runs page: runs
+                // stay on the attendee's computer.
+                let Some(host) = self.state.attending.clone() else {
+                    return bar
+                        .child(wordmark)
+                        .child(div().flex().gap_1().child(catalog).child(history))
+                        .child(fill)
+                        .children(update)
+                        .children(connected)
+                        .child(Self::on_click(sign_out, cx, |this, _| {
+                            this.send(Command::SignOut)
+                        }));
+                };
+                let leave = kit::button(
+                    p,
+                    "leave-workshop",
+                    Kind::Ghost,
+                    Size::Small,
+                    None,
+                    "Leave workshop",
+                    None,
+                );
                 bar.child(wordmark)
-                    .child(div().flex().gap_1().child(catalog).child(history))
+                    .child(div().flex().gap_1().child(catalog))
+                    .child(kit::status(p.brand_text, format!("Workshop at {host}")))
+                    .when(self.state.host_shells > 0, |bar| {
+                        bar.child(kit::status(p.green, "Host connected"))
+                    })
                     .child(fill)
-                    .children(update)
                     .children(connected)
-                    .child(Self::on_click(sign_out, cx, |this, _| {
-                        this.send(Command::SignOut)
+                    .child(Self::on_click(leave, cx, |this, _| {
+                        this.send(Command::Workshop(WorkshopCall::Leave))
                     }))
             }
             // Signed out too: an app too old to sign in can still update.
@@ -557,6 +631,15 @@ impl Jumper {
                     )
             }
             Screen::SignedOut => {
+                let join = kit::button(
+                    p,
+                    "open-join",
+                    Kind::Outline,
+                    Size::Small,
+                    None,
+                    "Join workshop",
+                    None,
+                );
                 let sign_in = kit::button(
                     p,
                     "sign-in",
@@ -572,6 +655,73 @@ impl Jumper {
                         "Intar opens your browser to sign you in, then brings you back here. You never type a password into this app.",
                     ))
                     .child(div().flex().child(Self::on_click(sign_in, cx, |this, _| this.send(Command::SignIn))))
+                    .child(
+                        kit::card(p)
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px(px(14.))
+                            .py_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().font_weight(FontWeight::MEDIUM).child("In a workshop?"))
+                                    .child(kit::meta(p, "Join with the six words your host shows. No account needed.")),
+                            )
+                            .child(Self::on_click(join, cx, |this, _| {
+                                this.state.error = None;
+                                this.state.screen = Screen::Join;
+                            })),
+                    )
+            }
+            Screen::Join => {
+                let join = kit::button(
+                    p,
+                    "join",
+                    Kind::Primary,
+                    Size::Large,
+                    None,
+                    if self.joining {
+                        "Looking for the workshop…"
+                    } else {
+                        "Join workshop"
+                    },
+                    None,
+                );
+                let back =
+                    kit::button(p, "join-back", Kind::Ghost, Size::Large, None, "Back", None);
+                let typed = |at: usize| self.invite[at].read(cx).text().trim().to_owned();
+                let ready = !typed(0).is_empty() && !typed(1).is_empty() && !self.joining;
+                column
+                    .child(words(
+                        "Join a workshop",
+                        "Your host's app serves the workshop on this network. Labs run on this computer; your host sees your progress and can open a shell in your lab.",
+                    ))
+                    .child(div().flex().flex_col().gap_2().children(self.invite.iter().cloned()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(Self::on_click(join.when(!ready, |join| join.opacity(0.5)), cx, move |this, cx| {
+                                let typed = |at: usize| this.invite[at].read(cx).text().trim().to_owned();
+                                let (code, name, address) = (typed(0), typed(1), typed(2));
+                                if this.joining || code.is_empty() || name.is_empty() {
+                                    return;
+                                }
+                                this.joining = true;
+                                this.state.error = None;
+                                this.send(Command::Workshop(WorkshopCall::Join {
+                                    code,
+                                    name,
+                                    address: (!address.is_empty()).then_some(address),
+                                }));
+                            }))
+                            .child(Self::on_click(back, cx, |this, _| {
+                                this.state.error = None;
+                                this.state.screen = Screen::SignedOut;
+                            })),
+                    )
             }
             Screen::Starting => column.child(words(
                 "Opening your keychain…",
@@ -590,6 +740,265 @@ impl Jumper {
             .justify_center()
             .p_8()
             .child(column.children(self.state.error.clone().map(|error| kit::failure(p, error))))
+    }
+
+    /// The workshop this app hosts: its preparation, then its code and roster.
+    fn host(&self, p: &Palette, cx: &Context<Self>) -> Div {
+        if let Some((attendee, view)) = &self.shell {
+            let name = self
+                .state
+                .roster
+                .iter()
+                .find(|row| &row.id == attendee)
+                .map_or_else(|| "An attendee".to_owned(), |row| row.name.clone());
+            let close = kit::button(
+                p,
+                "close-shell",
+                Kind::Outline,
+                Size::Small,
+                None,
+                "Close shell",
+                None,
+            );
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgb(term::BORDER))
+                .bg(rgb(term::BG))
+                .child(
+                    div()
+                        .h(px(42.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .bg(rgb(term::SURFACE))
+                        .border_b_1()
+                        .border_color(rgb(term::BORDER))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(MONO)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(term::TEXT))
+                                .child(format!("{name} \u{b7} {}", view.read(cx).machine())),
+                        )
+                        .child(Self::on_click(close, cx, |this, _| this.shell = None)),
+                )
+                .child(div().flex_1().min_h_0().child(view.clone()));
+        }
+        let column = div().w(px(620.)).flex().flex_col().gap(px(24.));
+        let back = kit::button(
+            p,
+            "host-back",
+            Kind::Outline,
+            Size::Medium,
+            None,
+            "Back to catalog",
+            None,
+        );
+        let back = Self::on_click(back, cx, |this, _| {
+            this.state.error = None;
+            this.state.screen = Screen::Catalog;
+        });
+        let column = match (&self.state.hosting, self.state.preparing) {
+            (None, Some((done, total))) => column
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(kit::status(p.brand_text, "Preparing"))
+                        .child(kit::feature(p, "Getting the workshop ready"))
+                        .child(kit::lede(
+                            p,
+                            "Intar sends the course and every image its labs boot from. After this the workshop runs on this network alone.",
+                        )),
+                )
+                .child(kit::meta(
+                    p,
+                    if total == 0 {
+                        "Asking Intar for the course…".to_owned()
+                    } else {
+                        format!("{} of {}", megabytes(done), megabytes(total))
+                    },
+                )),
+            (None, None) => column
+                .child(kit::feature(p, "The workshop is not served"))
+                .child(div().flex().child(back)),
+            (Some(hosting), _) => {
+                let copy = kit::button(
+                    p,
+                    "copy-code",
+                    Kind::Outline,
+                    Size::Small,
+                    Some(if self.copied { "check" } else { "copy" }),
+                    if self.copied { "Copied" } else { "Copy" },
+                    None,
+                );
+                let stop = kit::button(p, "stop-hosting", Kind::QuietDanger, Size::Medium, Some("stop"), "Stop workshop", None);
+                let code = hosting.code.clone();
+                let roster = &self.state.roster;
+                let rows = roster.iter().enumerate().map(|(position, row)| {
+                    let progress = if row.solved {
+                        "Solved".to_owned()
+                    } else if row.tasks > 0 {
+                        format!("{} of {} tasks", row.passed, row.tasks)
+                    } else {
+                        String::new()
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .py(px(11.))
+                        .when(position > 0, |row| row.border_t_1())
+                        .border_color(rgb(p.border))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(kit::card_title(p, row.name.clone()))
+                                .child(kit::meta(p, row.lecture.clone().unwrap_or_else(|| "Not in a lab yet".to_owned()))),
+                        )
+                        .child(kit::label(p, progress).text_color(rgb(if row.solved { p.green } else { p.text })))
+                        .when(row.shell, |line| {
+                            let attendee = row.id.clone();
+                            let open = div()
+                                .id(("shell", position))
+                                .debug_selector(move || format!("shell-{position}"))
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Open shell");
+                            line.child(Self::on_click(open, cx, move |this, _| {
+                                this.state.error = None;
+                                this.send(Command::Workshop(WorkshopCall::Shell {
+                                    attendee: attendee.clone(),
+                                }));
+                            }))
+                        })
+                        .when(row.seen_seconds_ago > 30, |line| {
+                            line.child(kit::caption(p, format!("seen {} min ago", row.seen_seconds_ago.div_ceil(60))))
+                        })
+                        .child({
+                            // They can join again with the code; the host sends
+                            // away someone who should not be here, or left.
+                            let attendee = row.id.clone();
+                            let remove = div()
+                                .id(("remove", position))
+                                .debug_selector(move || format!("remove-{position}"))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.muted))
+                                .child("Remove");
+                            Self::on_click(remove, cx, move |this, _| {
+                                this.state.error = None;
+                                this.send(Command::Workshop(WorkshopCall::Remove {
+                                    attendee: attendee.clone(),
+                                }));
+                            })
+                        })
+                });
+                column
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(kit::status(p.green, "Served on this network"))
+                            .child(kit::page(p, hosting.course.clone())),
+                    )
+                    .child(
+                        kit::card(p)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p_5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(kit::label(p, "Invite code").flex_1())
+                                    .child(Self::on_click(copy, cx, move |this, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                        this.copied = true;
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(26.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(hosting.code.clone()),
+                            )
+                            .child(kit::meta(
+                                p,
+                                format!(
+                                    "Attendees choose Join workshop in Intar and type these words. If the app does not find this computer, they add its address: {}",
+                                    hosting.address
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(kit::label(p, plural(roster.len(), "attendee", "attendees")).flex_1())
+                            .when(!roster.is_empty(), |line| {
+                                let export = kit::button(
+                                    p,
+                                    "export-roster",
+                                    Kind::Outline,
+                                    Size::Small,
+                                    Some(if self.exported { "check" } else { "copy" }),
+                                    if self.exported { "Copied" } else { "Copy as CSV" },
+                                    None,
+                                );
+                                line.child(Self::on_click(export, cx, |this, cx| {
+                                    let csv = crate::workshop::roster_csv(&this.state.roster);
+                                    cx.write_to_clipboard(ClipboardItem::new_string(csv));
+                                    this.exported = true;
+                                }))
+                            }),
+                    )
+                    .child(if roster.is_empty() {
+                        kit::support(p, "Nobody joined yet.")
+                    } else {
+                        kit::card(p).children(rows)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(back)
+                            .child(Self::on_click(stop, cx, |this, _| {
+                                this.send(Command::Workshop(WorkshopCall::StopHosting))
+                            })),
+                    )
+            }
+        };
+        kit::panel(p).flex_1().flex().justify_center().p_8().child(
+            div().id("host").overflow_y_scroll().child(
+                column.children(self.state.error.clone().map(|error| kit::failure(p, error))),
+            ),
+        )
     }
 
     fn catalog(&self, p: &Palette, cx: &Context<Self>) -> Div {
@@ -773,6 +1182,31 @@ impl Jumper {
                             .gap_1()
                             .child(kit::page(p, course.title.clone()))
                             .child(kit::meta(p, facts.join(" · "))),
+                    )
+                    .when(
+                        course.organization_id.is_some() && self.state.attending.is_none(),
+                        |header| {
+                            let label =
+                                if self.state.hosting.is_some() || self.state.preparing.is_some() {
+                                    "Workshop"
+                                } else {
+                                    "Host workshop"
+                                };
+                            let host = kit::button(
+                                p,
+                                "host",
+                                Kind::Outline,
+                                Size::Medium,
+                                None,
+                                label,
+                                None,
+                            );
+                            header.child(Self::on_click(host, cx, |this, _| {
+                                if let Some(host) = this.state.host_course() {
+                                    this.send(host);
+                                }
+                            }))
+                        },
                     )
                     .child(div().w(px(260.)).child(self.search.clone())),
             )
@@ -1270,14 +1704,15 @@ impl Jumper {
                         .justify_end()
                         .gap_2()
                         .child(self.back_to_catalog(p, "back-card", Kind::Outline, Size::Medium, cx))
-                        .child({
+                        // A workshop's host keeps no recaps.
+                        .children(self.state.attending.is_none().then(|| {
                             let see = kit::button(p, "see-recap", Kind::Primary, Size::Medium, None, "See your recap", Some("arrow-right"));
                             let run_id = run.run_id.clone();
                             Self::on_click(see, cx, move |this, _| {
                                 let load = this.state.open_recap(&run_id);
                                 this.send(load);
                             })
-                        }),
+                        })),
                 );
             return body.child(
                 kit::panel(p)
@@ -1462,7 +1897,12 @@ impl Jumper {
 impl Render for Jumper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        if let Some(view) = self.terminal.as_ref().filter(|_| self.focus_terminal) {
+        let focused = if self.state.screen == Screen::Host {
+            self.shell.as_ref().map(|(_, view)| view)
+        } else {
+            self.terminal.as_ref()
+        };
+        if let Some(view) = focused.filter(|_| self.focus_terminal) {
             window.focus(&view.focus_handle(cx), cx);
             self.focus_terminal = false;
         }
@@ -1474,6 +1914,7 @@ impl Render for Jumper {
             Screen::Catalog | Screen::Lecture { .. } => (self.catalog(p, cx), None),
             Screen::History => (self.history(p, cx), None),
             Screen::Recap(_) => (self.recap(p, cx), None),
+            Screen::Host => (self.host(p, cx), None),
             Screen::Run(run) => (
                 self.run(p, run, cx),
                 self.ending.then(|| self.end_confirm(p, run, cx)),
@@ -1750,6 +2191,7 @@ mod tests {
     #[gpui::test]
     fn the_end_confirm_closes_outside_and_ends_on_its_button(cx: &mut TestAppContext) {
         let run = LocalRunV1 {
+            extra_authorized_keys: Vec::new(),
             run_id: "run-1".into(),
             scenario_id: "intar/web".into(),
             state: "running".into(),
@@ -1788,6 +2230,78 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_host_shares_its_code_opens_a_shell_and_stops(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::Host;
+        state.hosting = Some(crate::state::HostingView {
+            course: "Web".into(),
+            code: "orbit maple rocket stone fever ladder".into(),
+            address: "10.0.0.2:4000".into(),
+        });
+        state.roster = vec![crate::state::RosterRow {
+            id: "att-1".into(),
+            name: "Ada".into(),
+            shell: true,
+            lecture: Some("Serve".into()),
+            passed: 1,
+            tasks: 2,
+            solved: false,
+            seen_seconds_ago: 0,
+        }];
+        let (_view, cx, mut heard) = open(cx, state);
+        click(cx, "copy-code");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("orbit maple rocket stone fever ladder".into())
+        );
+        click(cx, "export-roster");
+        assert!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|csv| csv.contains("\"Ada\",\"Serve\",1,2,false"))
+        );
+        click(cx, "shell-0");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::Shell {
+                attendee: "att-1".into()
+            }))
+        );
+        click(cx, "remove-0");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::Remove {
+                attendee: "att-1".into()
+            }))
+        );
+        click(cx, "stop-hosting");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::StopHosting))
+        );
+    }
+
+    #[gpui::test]
+    fn joining_takes_a_code_and_a_name(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::SignedOut;
+        let (view, cx, mut heard) = open(cx, state);
+        click(cx, "open-join");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.screen.clone()),
+            Screen::Join
+        );
+        // Nothing typed, nothing asked.
+        click(cx, "join");
+        assert!(heard.try_recv().is_err());
+        click(cx, "join-back");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.screen.clone()),
+            Screen::SignedOut
+        );
+    }
+
+    #[gpui::test]
     fn copy_link_copies_and_says_so(cx: &mut TestAppContext) {
         let mut state = State::default();
         state.screen = Screen::SigningIn("https://intar.dev/sign-in".into());
@@ -1818,6 +2332,7 @@ mod tests {
 
     fn run(active: bool) -> LocalRunV1 {
         LocalRunV1 {
+            extra_authorized_keys: Vec::new(),
             run_id: "run-1".into(),
             scenario_id: "intar/web".into(),
             state: "running".into(),
@@ -2218,6 +2733,15 @@ mod tests {
         );
         assert!(view.read_with(cx, |view, _| view.state.screen
             == Screen::Recap("run-1".into())));
+    }
+
+    #[gpui::test]
+    fn a_workshop_run_offers_no_recap(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::Run(run(false));
+        state.attending = Some("10.0.0.2:4000".into());
+        let (_view, cx, _heard) = open(cx, state);
+        assert!(cx.debug_bounds("see-recap").is_none());
     }
 
     #[gpui::test]

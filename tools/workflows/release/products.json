@@ -95,6 +95,7 @@
     "runner": "namespace-profile-macos-arm64-smol",
     "paths": [
       "apps/jumper/**",
+      "crates/abydos/**",
       "crates/dhd/**",
       "crates/intar-contracts/**",
       "crates/intar-kino-proto/**",

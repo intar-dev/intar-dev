@@ -9,6 +9,8 @@ rust-version.workspace = true
 description = "The intar desktop app: run labs on your own computer."
 
 [dependencies]
+# Workshop mode: the host's server, the six-word invite and pinned TLS.
+abydos = { path = "../../crates/abydos" }
 anyhow.workspace = true
 # Terminal emulation for the run's terminal; the app draws the grid itself.
 alacritty_terminal.workspace = true
@@ -26,6 +28,8 @@ russh.workspace = true
 pulldown-cmark.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { workspace = true, features = ["ring", "std"] }
+# A host raises its open-file limit for a room's connections.
+rustix.workspace = true
 serde_json.workspace = true
 # Downloads are checked against their digests; disk chunks are zstd.
 sha2.workspace = true

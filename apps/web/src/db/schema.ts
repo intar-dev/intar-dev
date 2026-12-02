@@ -43,6 +43,7 @@ export {
   scenarioRuns,
   scenarioRunSessionTranscripts,
   scenarioRunSshKeys,
+  workshopGrants,
 } from "./schema/runs";
 export {
   bundles,

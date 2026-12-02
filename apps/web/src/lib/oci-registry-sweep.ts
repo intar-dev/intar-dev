@@ -227,7 +227,11 @@ pin_roots(kind, digest, source) AS (
   -- Every Kino artifact: an artifact can be pinned long after its push, and a
   -- re-push keeps its first created_at. They are few and small.
   UNION ALL SELECT 'manifest', digest, 'kino artifact' FROM registry_manifests WHERE artifact_type = '${KINO_ARTIFACT_TYPE}'
-  UNION ALL SELECT 'manifest', digest, 'young manifest' FROM registry_manifests WHERE created_at >= ?1),
+  UNION ALL SELECT 'manifest', digest, 'young manifest' FROM registry_manifests WHERE created_at >= ?1
+  -- A workshop's images and specs while its host may pull them (#584); its
+  -- Kino is an artifact, kept above.
+  UNION ALL SELECT 'manifest', image_digest, 'workshop ' || user_id FROM workshop_grants WHERE expires_at >= ?1
+  UNION ALL SELECT 'blob', spec_digest, 'workshop ' || user_id FROM workshop_grants WHERE expires_at >= ?1),
 -- D1 allows five terms per compound SELECT, hence the five parts.
 roots(kind, digest, source) AS (
   SELECT * FROM revision_roots UNION ALL SELECT * FROM activity_roots

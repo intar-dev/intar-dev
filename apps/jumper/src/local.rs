@@ -41,7 +41,12 @@ pub struct Local {
     stopped: Option<(LocalRunV1, String)>,
     /// A cluster lab's Talos nodes, and the hub of their lab network.
     cluster: Option<Cluster>,
+    /// The running machine's name, SSH port and host keys once its SSH is
+    /// up: where a workshop host's shell is carried (`abydos::relay`).
+    reachable: Reachable,
 }
+
+pub type Reachable = Arc<std::sync::Mutex<Option<(String, u16, Vec<String>)>>>;
 
 struct Cluster {
     nodes: Vec<RunningNode>,
@@ -64,7 +69,19 @@ impl Local {
             terminal: None,
             stopped: None,
             cluster: None,
+            reachable: Reachable::default(),
         }
+    }
+
+    pub fn reachable(&self) -> Reachable {
+        self.reachable.clone()
+    }
+
+    fn reach(&self, machine: Option<(String, u16, Vec<String>)>) {
+        *self
+            .reachable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = machine;
     }
 
     /// Whether a machine is running on this computer.
@@ -93,7 +110,7 @@ impl Local {
         // progress starts over per image; sum them if learners mind.
         for machine in &run.machines {
             if let Err(reason) =
-                crate::pull::pull(&channel, &Cache::new(&cache), machine, downloaded).await
+                crate::pull::pull(&channel, &Cache::new(&cache), machine, false, downloaded).await
             {
                 return MachineStatus::Failed(reason);
             }
@@ -135,7 +152,10 @@ impl Local {
             Ok(key) => key,
             Err(reason) => return MachineStatus::Failed(reason),
         };
-        let login = key.public_openssh.clone();
+        // A workshop host's key lets its shell in as well.
+        let logins: Vec<String> = std::iter::once(key.public_openssh.clone())
+            .chain(run.extra_authorized_keys.iter().cloned())
+            .collect();
         let (run_id, machine) = (run.run_id.clone(), machine.clone());
         let handle = tokio::runtime::Handle::current();
         // A guest without internet access reaches the app through this
@@ -198,7 +218,7 @@ impl Local {
                 disk_mib: machine.disk_mib,
                 egress: machine.egress,
                 relay: &relay,
-                authorized_keys: &[login],
+                authorized_keys: &logins,
                 on: None,
                 ready_seconds: None,
                 lab,
@@ -233,6 +253,7 @@ impl Local {
 
     /// Stops the machine, if one runs. Waits for QEMU to be gone.
     pub async fn stop(&mut self) {
+        self.reach(None);
         self.last = None;
         self.key = None;
         self.terminal = None;
@@ -319,6 +340,20 @@ impl Local {
             });
         }
         let mut status = latest.as_ref().map(MachineStatus::of);
+        if let Some(report) = latest
+            .as_ref()
+            .filter(|report| report.ssh_ready && !report.ssh_host_keys_openssh.is_empty())
+        {
+            let machine = (
+                machine.name.clone(),
+                machine.ssh_port,
+                report.ssh_host_keys_openssh.clone(),
+            );
+            *self
+                .reachable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(machine);
+        }
         // Once the guest's SSH is up and it has said which host keys are its
         // own, the terminal can open; that happens once per run.
         let terminal = latest
@@ -359,6 +394,12 @@ impl Local {
             // the sessions it recorded.
             self.stopped = Some((run.clone(), machine.name.clone()));
             self.machine = None;
+            // Its port may be taken by anything now: the host's shell no
+            // longer reaches it.
+            *self
+                .reachable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         let status = status.filter(|status| self.last.as_ref() != Some(status));
         if let Some(status) = &status {
@@ -558,6 +599,7 @@ mod tests {
 
     fn run() -> LocalRunV1 {
         LocalRunV1 {
+            extra_authorized_keys: Vec::new(),
             run_id: "run-1".into(),
             scenario_id: "intar/web".into(),
             state: "provisioning".into(),
