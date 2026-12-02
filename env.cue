@@ -131,6 +131,17 @@ schema.#Project & {
 			#Cargo & {args: ["nextest", "run", "--workspace"]},
 		]
 
+		// The gate release.yml runs for a commit CI did not pass: verify's,
+		// without the desktop app. It alone links GPUI's desktop libraries,
+		// which the release runners lack, and its own gate covers it there.
+		"verify-release": [
+			_t.verify[0],
+			_t.verify[1],
+			_t."fmt-check",
+			#Cargo & {args: ["clippy", "--workspace", "--exclude", "jumper", "--all-targets", "--", "-D", "warnings"]},
+			#Cargo & {args: ["nextest", "run", "--workspace", "--exclude", "jumper"]},
+		]
+
 		security: {
 			type: "group"
 			// Owner: Web. GHSA-fc5q-39xc-vjpf: picomatch <= 4.0.7 (ReDoS in a crafted
