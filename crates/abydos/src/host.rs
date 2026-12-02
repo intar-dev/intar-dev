@@ -782,11 +782,19 @@ impl AsyncRead for Conn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let this = &mut *self;
-        if !this.trusted.load(Ordering::Acquire) && this.deadline.as_mut().poll(cx).is_ready() {
+        if self.expired(cx) {
             return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
         }
-        Pin::new(&mut this.tls).poll_read(cx, buf)
+        Pin::new(&mut self.tls).poll_read(cx, buf)
+    }
+}
+
+impl Conn {
+    /// Whether an untrusted connection is past its deadline. Checked on
+    /// writes and flushes too: a client that pipelines requests and never
+    /// reads the answers stalls hyper in a flush, where reads stop.
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        !self.trusted.load(Ordering::Acquire) && self.deadline.as_mut().poll(cx).is_ready()
     }
 }
 
@@ -796,10 +804,16 @@ impl AsyncWrite for Conn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
         Pin::new(&mut self.tls).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
         Pin::new(&mut self.tls).poll_flush(cx)
     }
 
@@ -812,6 +826,9 @@ impl AsyncWrite for Conn {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
         Pin::new(&mut self.tls).poll_write_vectored(cx, bufs)
     }
 
@@ -929,7 +946,7 @@ mod tests {
     /// places under the caps back.
     #[tokio::test]
     async fn a_silent_connection_is_closed() {
-        use tokio::io::AsyncReadExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let _ = rustls::crypto::ring::default_provider().install_default();
         let identity = HostIdentity::generate().expect("identity");
         let pin = identity.invite().pin;
@@ -952,10 +969,29 @@ mod tests {
             crate::tls::client_config(pin).expect("tls"),
         ));
         let name = rustls::pki_types::ServerName::try_from("workshop").expect("name");
-        let mut tls = connector.connect(name, tcp).await.expect("handshake");
+        let mut tls = connector.connect(name.clone(), tcp).await.expect("handshake");
         let mut byte = [0u8; 1];
         let closed = tokio::time::timeout(UNTRUSTED * 5, tls.read(&mut byte)).await;
         assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+
+        // Nor one that pipelines requests and never reads the answers: the
+        // server stalls in a flush, and is closed there.
+        let tcp = tokio::net::TcpStream::connect(running.address)
+            .await
+            .expect("connect");
+        let mut tls = connector.connect(name, tcp).await.expect("handshake");
+        let requests = "GET /v2/x HTTP/1.1\r\nhost: w\r\n\r\n".repeat(1000);
+        let flood = async {
+            loop {
+                if tls.write_all(requests.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        };
+        assert!(
+            tokio::time::timeout(UNTRUSTED * 10, flood).await.is_ok(),
+            "the connection stayed open"
+        );
         running.stop().await;
     }
 
