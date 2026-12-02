@@ -29,15 +29,20 @@ export interface RehearsalEvidence {
 }
 
 /**
- * The tables the pending migrations may rebuild; their rows are still
- * compared. runtime_vms: the rebuild copies rows only when it is empty, as
- * the cutover wipe leaves it: before 0046 the table has no digest columns,
- * so a leftover row fails the digest CHECK and the whole batch rolls back.
- * The deploy checks the wipe before maintenance instead of relying on that.
- * workshop_grants: 0056 rebuilds it to let `organization_id` be null, for a
- * grant from the public catalog (#586).
+ * The one table the pending migrations may rebuild. The rebuild copies rows
+ * only when runtime_vms is empty, as the cutover wipe leaves it: before 0046
+ * the table has no digest columns, so a leftover row fails the digest CHECK
+ * and the whole batch rolls back. The deploy checks the wipe before
+ * maintenance instead of relying on that.
  */
-export const REBUILT_TABLES: readonly string[] = ["runtime_vms", "workshop_grants"];
+export const REBUILT_TABLES: readonly string[] = ["runtime_vms"];
+
+/**
+ * The tables the pending migrations may redefine, keeping every column and
+ * every row: 0056 rebuilds workshop_grants to let `organization_id` be null,
+ * for a grant from the public catalog (#586).
+ */
+export const REDEFINED_TABLES: readonly string[] = ["workshop_grants"];
 
 /**
  * The columns the pending migrations may drop, by table; any other dropped
@@ -130,7 +135,7 @@ export async function snapshotTables(
 /**
  * Every table present before the migrations must keep every column it had,
  * except the ones DROPPED_COLUMNS allows, and hold the rows it held, compared in those columns; a table whose columns
- * did not change must also keep its definition, unless it is a rebuilt one.
+ * did not change must also keep its definition, unless it is a rebuilt or redefined one.
  * A table the migrations add must be empty.
  */
 export function comparePreservedTables(
@@ -156,7 +161,7 @@ export function comparePreservedTables(
           : [-1]);
     if (kept.includes(-1)) throw new Error(`the migrations dropped a column of ${name}`);
     const sameColumns = JSON.stringify(earlier.columns) === JSON.stringify(table.columns);
-    if (sameColumns && !rebuilt && earlier.sql !== table.sql) {
+    if (sameColumns && !rebuilt && !REDEFINED_TABLES.includes(name) && earlier.sql !== table.sql) {
       throw new Error(`the migrations changed the definition of ${name}`);
     }
     const project = (columns: readonly string[], rows: TableSnapshot["rows"]) => {
