@@ -174,6 +174,26 @@ pub async fn pull(
     // Kept already when not asked to keep, or when the store holds it.
     let held =
         |digest: &OciDigest| -> Result<bool, String> { Ok(!keep || at("oci", digest)?.is_file()) };
+    // A manifest is kept before its blobs, so a keeping pull that stopped
+    // halfway leaves it behind: it is held only with every blob it names
+    // (its config too, when attendees fetch that).
+    let held_all = |digest: &OciDigest, config: bool| -> Result<bool, String> {
+        if !keep {
+            return Ok(true);
+        }
+        let Ok(manifest) = std::fs::read(at("oci", digest)?) else {
+            return Ok(false);
+        };
+        let Ok(manifest) = serde_json::from_slice::<OciManifestV1>(&manifest) else {
+            return Ok(false);
+        };
+        let mut blobs = manifest
+            .layers
+            .iter()
+            .map(|layer| &layer.digest)
+            .chain(config.then_some(&manifest.config.digest));
+        blobs.try_fold(true, |all, blob| Ok(all && held(blob)?))
+    };
 
     let spec_path = at("specs", &spec)?;
     if !spec_path.is_file() || !held(&spec)? {
@@ -189,7 +209,7 @@ pub async fn pull(
     }
 
     let kino_path = at("kino", &kino)?;
-    if !kino_path.is_file() || !held(&kino)? {
+    if !kino_path.is_file() || !held_all(&kino, false)? {
         let path = format!("/v2/kino/manifests/{}", kino.as_str());
         let manifest = fetch(
             channel.registry(&path),
@@ -218,7 +238,7 @@ pub async fn pull(
         publish(&kino_path, &bytes)?;
     }
 
-    if cache.image(image.as_str()).is_ok() && held(&image)? {
+    if cache.image(image.as_str()).is_ok() && held_all(&image, true)? {
         return Ok(());
     }
     pull_image(channel, &at("machines", &image)?, &image, &kept, tell).await
@@ -631,6 +651,13 @@ mod tests {
         for hex in kept {
             assert!(store.join(hex).is_file(), "{hex} was not kept");
         }
+        // A keeping pull that stopped after the manifest is finished on the next.
+        let lost = store.join(layers[0].digest.hex());
+        std::fs::remove_file(&lost).expect("lose a blob");
+        pull(&channel, &cache, &machine(&image), true, &none)
+            .await
+            .expect("kept again");
+        assert!(lost.is_file(), "the lost blob was not kept again");
 
         // A Talos node's image keeps its lab address beside it.
         let mut node = disk(vec![(0, 1, raw_hex(&a))]);

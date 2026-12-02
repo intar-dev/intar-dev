@@ -197,7 +197,7 @@ fn router(host: Arc<Host>) -> axum::Router {
         )
         .route(
             "/api/local/courses/{course}/lectures/{lecture}/complete",
-            post(lecture),
+            post(complete),
         )
         .route("/api/local/runs", post(start).get(history))
         .route("/api/local/runs/{run}", get(run))
@@ -325,9 +325,23 @@ async fn lecture(
     Path((_course, lecture)): Path<(String, String)>,
 ) -> Response {
     match host.caller(&headers) {
-        Ok(id) => answer(host.workshop().lecture(&id, &lecture)),
+        Ok(id) => answer(host.workshop().lecture(&id, &lecture, false)),
         Err(refusal) => refused(refusal),
     }
+}
+
+async fn complete(
+    State(host): State<Arc<Host>>,
+    headers: HeaderMap,
+    Path((_course, lecture)): Path<(String, String)>,
+) -> Response {
+    let id = match host.caller(&headers) {
+        Ok(id) => id,
+        Err(refusal) => return refused(refusal),
+    };
+    let done = host.workshop().lecture(&id, &lecture, true);
+    host.save(true);
+    answer(done)
 }
 
 async fn start(

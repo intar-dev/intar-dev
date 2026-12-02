@@ -80,6 +80,10 @@ pub struct Attendee {
     pub joined_at_ms: u64,
     pub last_seen_ms: u64,
     pub run: Option<AttendeeRun>,
+    /// Lectures done: a lab solved, or a lecture without one read. Kept
+    /// apart from the run, which the next lab replaces.
+    #[serde(default)]
+    pub completed: BTreeSet<String>,
 }
 
 /// An attendee's run of one lab. One at a time: a new start ends the last.
@@ -164,6 +168,7 @@ impl Workshop {
                 joined_at_ms: now,
                 last_seen_ms: now,
                 run: None,
+                completed: BTreeSet::new(),
             },
         );
         let issued = self.issue(&id)?;
@@ -221,7 +226,8 @@ impl Workshop {
 
     /// The workshop's course, as intar's catalog lists one.
     pub fn catalog(&mut self, id: &str) -> Result<LocalCatalogV1, Refusal> {
-        let run = self.attendee(id)?.run.clone();
+        let attendee = self.attendee(id)?;
+        let (run, completed) = (attendee.run.clone(), attendee.completed.clone());
         let course = &self.bundle.course;
         let lectures = course
             .lectures
@@ -232,7 +238,7 @@ impl Workshop {
                     .as_ref()
                     .filter(|run| run.lecture_id == lecture.lecture_id);
                 let state = match mine {
-                    Some(run) if run.solved_at_ms.is_some() => "completed",
+                    _ if completed.contains(&lecture.lecture_id) => "completed",
                     Some(run) if run.active => "in_progress",
                     _ if lecture.waiting => "waiting_for_scenario",
                     _ => "available",
@@ -266,14 +272,29 @@ impl Workshop {
         })
     }
 
-    pub fn lecture(&mut self, id: &str, lecture_id: &str) -> Result<LocalLectureAnswerV1, Refusal> {
-        self.attendee(id)?;
+    /// A lecture's theory; with `complete`, a lecture without a lab is
+    /// marked read. A lab's lecture completes only by solving it.
+    pub fn lecture(
+        &mut self,
+        id: &str,
+        lecture_id: &str,
+        complete: bool,
+    ) -> Result<LocalLectureAnswerV1, Refusal> {
         let lectures = &self.bundle.course.lectures;
         let (index, lecture) = lectures
             .iter()
             .enumerate()
             .find(|(_, lecture)| lecture.lecture_id == lecture_id)
             .ok_or_else(|| Refusal::not_found("lecture"))?;
+        let readable = lecture.lab.is_none();
+        let attendee = self
+            .attendees
+            .get_mut(id)
+            .ok_or_else(|| Refusal::new(401, "signed_out", "not in this workshop"))?;
+        if complete && readable {
+            attendee.completed.insert(lecture_id.to_owned());
+        }
+        let done = attendee.completed.contains(lecture_id);
         Ok(LocalLectureAnswerV1 {
             protocol: SUBSPACE_PROTOCOL_VERSION,
             locked: false,
@@ -284,7 +305,7 @@ impl Workshop {
                 body_markdown: lecture.body_markdown.clone(),
                 ordinal: index as u32 + 1,
                 count: lectures.len() as u32,
-                state: "available".to_owned(),
+                state: if done { "completed" } else { "available" }.to_owned(),
             }),
         })
     }
@@ -437,11 +458,12 @@ impl Workshop {
             }
             run.clone()
         };
-        if solved.solved_at_ms.is_none()
-            && self.learning_of(&solved)?.solved
-            && let Some(run) = self.attendee(id)?.run.as_mut()
-        {
-            run.solved_at_ms = Some(now_ms());
+        if solved.solved_at_ms.is_none() && self.learning_of(&solved)?.solved {
+            let attendee = self.attendee(id)?;
+            attendee.completed.insert(solved.lecture_id.clone());
+            if let Some(run) = attendee.run.as_mut() {
+                run.solved_at_ms = Some(now_ms());
+            }
         }
         Ok(view)
     }
@@ -793,6 +815,45 @@ pub(crate) mod tests {
             .expect_err("closed");
         assert_eq!(refused.code, "run_closed");
         assert!(refused.run.is_some_and(|run| !run.active));
+
+        // A solved lecture stays completed when a new run replaces the old.
+        workshop.start(&id, "acme/web").expect("rerun");
+        assert_eq!(
+            workshop.catalog(&id).expect("catalog").courses[0].lectures[1].state,
+            "completed"
+        );
+    }
+
+    #[test]
+    fn a_lecture_without_a_lab_completes_when_read() {
+        let mut workshop = Workshop::new(bundle());
+        let (id, _) = workshop.join("Ada").expect("join");
+        let state = |workshop: &mut Workshop, lecture: &str, complete: bool| {
+            workshop
+                .lecture(&id, lecture, complete)
+                .expect("lecture")
+                .lecture
+                .expect("theory")
+                .state
+        };
+        assert_eq!(state(&mut workshop, "intro", false), "available");
+        assert_eq!(state(&mut workshop, "intro", true), "completed");
+        // A lab's lecture completes only by solving its lab.
+        assert_eq!(state(&mut workshop, "web", true), "available");
+        let lectures = &workshop.catalog(&id).expect("catalog").courses[0].lectures;
+        assert_eq!(
+            (lectures[0].state.as_str(), lectures[1].state.as_str()),
+            ("completed", "available")
+        );
+        // It is kept with the roster.
+        let mut restarted = Workshop::new(bundle());
+        restarted
+            .restore(&workshop.save().expect("save"))
+            .expect("restore");
+        assert_eq!(
+            restarted.catalog(&id).expect("catalog").courses[0].lectures[0].state,
+            "completed"
+        );
     }
 
     #[test]

@@ -306,7 +306,11 @@ fn pinned(invite: &Invite) -> Result<reqwest::Client, String> {
     let tls = abydos::tls::client_config(invite.pin).map_err(|error| error.to_string())?;
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .timeout(Duration::from_secs(30))
+        // An image over busy wifi takes as long as it takes; a host that
+        // stops sending is given up on. The relay's upgraded connections
+        // are past both.
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())
 }
