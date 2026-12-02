@@ -313,8 +313,9 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     // empty once signed out, whether the learner or the server ended it.
                     if matches!(event, Event::SignedOut) {
                         channel = None;
-                        // A signed-out app serves no workshop: the next account
-                        // would see this one's code and roster.
+                        // A signed-out app serves no workshop until asked again. Kept
+                        // workshops stay listed: they are files of this computer's
+                        // user, as any of the app's files are, not of the account.
                         stop_hosting(&mut hosting).await;
                         local.stop().await;
                         // The host ended the workshop's sign-in, not the app's own.
@@ -406,7 +407,9 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                                             // Preparing a workshop waits for the lab; it
                                                             // does not end it.
                                                             | Command::Workshop(
-                                                                WorkshopCall::Prepare { .. } | WorkshopCall::Host { .. }
+                                                                WorkshopCall::Prepare { .. }
+                                                                    | WorkshopCall::Host { .. }
+                                                                    | WorkshopCall::Forget { .. }
                                                             )
                                                             | Command::ReadRun { .. }
                                                             | Command::Restore
