@@ -147,6 +147,10 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     if matches!(command, Command::EndRun { .. } | Command::SignOut) {
                         local.stop().await;
                     }
+                    if matches!(command, Command::Restore) {
+                        // What was prepared before can be hosted without a sign-in.
+                        let _ = outbox.send(Event::Saved(crate::workshop::saved()));
+                    }
                     let mut event = match command {
                         Command::Restore => match keychain.load() {
                             Ok(Some(tokens)) => {
@@ -200,7 +204,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         Command::ReadRun { run_id } => run_event(&channel, async |channel| channel.run(&run_id).await).await,
                         Command::EndRun { run_id } => run_event(&channel, async |channel| channel.end_run(&run_id).await).await,
                         Command::Workshop(call) => match call {
-                            WorkshopCall::Host { organization_id, course_id } => match (&channel, &set_aside) {
+                            WorkshopCall::Prepare { title, picks } => match (&channel, &set_aside) {
                                 (None, _) => Event::SignedOut,
                                 (Some(_), Some(_)) => Event::PreparingFailed("Leave the workshop you attend before you host one.".to_owned()),
                                 (Some(intar), None) => {
@@ -210,27 +214,32 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     // ponytail: preparing holds the engine until the images are
                                     // here; move it beside the loop, as a machine's start is, if
                                     // hosts want to do anything else meanwhile.
-                                    match crate::workshop::prepare(intar, &organization_id, &course_id, &preparing).await {
+                                    match crate::workshop::prepare(intar, &title, &picks, &preparing).await {
                                         Ok(bundle) => {
-                                            let course = bundle.course.title.clone();
-                                            stop_hosting(&mut hosting).await;
-                                            match crate::workshop::host(bundle).await {
-                                                Ok(served) => {
-                                                    let event = Event::Hosting {
-                                                        course,
-                                                        code: served.code.clone(),
-                                                        address: served.address.to_string(),
-                                                    };
-                                                    hosting = Some(served);
-                                                    event
-                                                }
-                                                Err(error) => Event::PreparingFailed(format!("The workshop could not be served on this network: {error}")),
-                                            }
+                                            let _ = outbox.send(Event::Saved(crate::workshop::saved()));
+                                            host_saved(&mut hosting, &bundle.course.course_id).await
                                         }
                                         Err(reason) => Event::PreparingFailed(reason),
                                     }
                                 }
                             },
+                            // A kept workshop needs neither a network nor a sign-in.
+                            WorkshopCall::Host { .. } if set_aside.is_some() => {
+                                Event::PreparingFailed("Leave the workshop you attend before you host one.".to_owned())
+                            }
+                            WorkshopCall::Host { id } => host_saved(&mut hosting, &id).await,
+                            WorkshopCall::Forget { id } => {
+                                let served = hosting.as_ref().is_some_and(|hosting| hosting.id == id);
+                                let forgotten = if served {
+                                    Err("Stop hosting this workshop before you delete it.".to_owned())
+                                } else {
+                                    crate::workshop::forget(&id)
+                                };
+                                match forgotten {
+                                    Ok(()) => Event::Saved(crate::workshop::saved()),
+                                    Err(reason) => Event::Failed(reason),
+                                }
+                            }
                             WorkshopCall::Shell { attendee } => shell(hosting.as_ref(), attendee).await,
                             WorkshopCall::Remove { attendee } => remove(hosting.as_ref(), &attendee).await,
                             WorkshopCall::StopHosting => {
@@ -304,8 +313,9 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     // empty once signed out, whether the learner or the server ended it.
                     if matches!(event, Event::SignedOut) {
                         channel = None;
-                        // A signed-out app serves no workshop: the next account
-                        // would see this one's code and roster.
+                        // A signed-out app serves no workshop until asked again. Kept
+                        // workshops stay listed: they are files of this computer's
+                        // user, as any of the app's files are, not of the account.
                         stop_hosting(&mut hosting).await;
                         local.stop().await;
                         // The host ended the workshop's sign-in, not the app's own.
@@ -396,7 +406,11 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                                         Command::LoadCatalog
                                                             // Preparing a workshop waits for the lab; it
                                                             // does not end it.
-                                                            | Command::Workshop(WorkshopCall::Host { .. })
+                                                            | Command::Workshop(
+                                                                WorkshopCall::Prepare { .. }
+                                                                    | WorkshopCall::Host { .. }
+                                                                    | WorkshopCall::Forget { .. }
+                                                            )
                                                             | Command::ReadRun { .. }
                                                             | Command::Restore
                                                             | Command::CheckUpdate
@@ -559,6 +573,23 @@ async fn run_event(
 async fn stop_hosting(hosting: &mut Option<crate::workshop::Hosting>) {
     if let Some(served) = hosting.take() {
         served.stop().await;
+    }
+}
+
+/// Serves the kept workshop `id` in place of the one served, as the event the UI gets.
+async fn host_saved(hosting: &mut Option<crate::workshop::Hosting>, id: &str) -> Event {
+    stop_hosting(hosting).await;
+    match crate::workshop::host(id).await {
+        Ok((course, served)) => {
+            let event = Event::Hosting {
+                course,
+                code: served.code.clone(),
+                address: served.address.to_string(),
+            };
+            *hosting = Some(served);
+            event
+        }
+        Err(reason) => Event::PreparingFailed(reason),
     }
 }
 

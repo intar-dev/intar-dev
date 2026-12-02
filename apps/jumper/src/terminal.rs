@@ -44,6 +44,26 @@ impl RunKey {
             private: Arc::new(private),
         })
     }
+
+    /// The private key in OpenSSH form, to keep on disk.
+    pub fn to_openssh(&self) -> Result<String, String> {
+        self.private
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .map(|text| text.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    /// A key kept with [`RunKey::to_openssh`].
+    pub fn from_openssh(text: &str) -> Result<Self, String> {
+        let private = PrivateKey::from_openssh(text).map_err(|error| error.to_string())?;
+        Ok(Self {
+            public_openssh: private
+                .public_key()
+                .to_openssh()
+                .map_err(|error| error.to_string())?,
+            private: Arc::new(private),
+        })
+    }
 }
 
 /// A byte stream SSH runs over instead of the port: a workshop host's relay

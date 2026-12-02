@@ -17,7 +17,7 @@ use crate::contract::{
     LocalCatalogV1, LocalLectureAnswerV1, LocalRunAnswerV1, LocalRunHistoryV1,
     LocalRunLearningAnswerV1, LocalRunRecapAnswerV1, LocalRunRefusalV1, LocalRunReportV1,
     LocalRunV1, RevealHintV1, SUBSPACE_OAUTH_CLIENT_ID, SUBSPACE_OAUTH_SCOPE,
-    SUBSPACE_PROTOCOL_VERSION, StartLocalRunV1, WorkshopBundleV1,
+    SUBSPACE_PROTOCOL_VERSION, StartLocalRunV1, WorkshopBundleV1, WorkshopPickV1,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use intar_contracts::bridge_v9::VmStateV3;
@@ -412,18 +412,20 @@ impl Subspace {
         self.call::<(), _>(Method::GET, &path, None, None).await
     }
 
-    /// One of `organization_id`'s own courses, to host as a workshop. Only
-    /// an admin of the organization gets it.
+    /// The lectures `picks` names as one workshop titled `title`, to host on
+    /// a local network.
     pub async fn workshop_bundle(
         &self,
-        organization_id: &str,
-        course_id: &str,
+        title: &str,
+        picks: &[WorkshopPickV1],
     ) -> Result<WorkshopBundleV1, Error> {
-        let path = format!(
-            "/api/local/workshop?organizationId={organization_id}&courseId={course_id}&arch={}",
-            std::env::consts::ARCH
-        );
-        self.call::<(), _>(Method::GET, &path, None, None).await
+        let body = serde_json::json!({
+            "title": title,
+            "arch": std::env::consts::ARCH,
+            "lectures": picks,
+        });
+        self.call(Method::POST, "/api/local/workshop", Some(&body), None)
+            .await
     }
 
     /// Marks a lecture without a lab as read; answers the lecture as it now is.

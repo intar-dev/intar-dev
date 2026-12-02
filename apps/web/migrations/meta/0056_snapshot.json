@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "5761dad9-22b4-49fc-b938-8211ab419990",
-  "prevId": "b220b86d-b9e2-40c6-bc71-6a748b73bcf6",
+  "id": "1e5a17c4-cd5b-4708-971d-b9214064eb2a",
+  "prevId": "5761dad9-22b4-49fc-b938-8211ab419990",
   "tables": {
     "access_events": {
       "name": "access_events",
@@ -8249,7 +8249,7 @@
           "name": "organization_id",
           "type": "text",
           "primaryKey": false,
-          "notNull": true,
+          "notNull": false,
           "autoincrement": false
         },
         "course_id": {

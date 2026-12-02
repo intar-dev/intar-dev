@@ -1,7 +1,8 @@
-//! Workshop mode (#584) as the app uses it: a host prepares one of its
-//! organization's courses and serves it on the local network
-//! (`abydos::host`), and an attendee joins with the six-word code and then
-//! talks to the host as it would to intar.
+//! Workshop mode (#584) as the app uses it: a host prepares lectures picked
+//! from its catalog while online, keeps them, and serves them on the local
+//! network (`abydos::host`), again later without a network; an attendee
+//! joins with the six-word code and then talks to the host as it would to
+//! intar.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use abydos::host::{HostOptions, serve};
 use abydos::invite::{HostIdentity, Invite};
 use abydos::relay::Relays;
 use abydos::workshop::Workshop;
-use subspace::contract::{LocalRunMachineV1, WorkshopBundleV1};
+use subspace::contract::{LocalRunMachineV1, WorkshopBundleV1, WorkshopPickV1};
 use subspace::{Subspace, Tokens};
 use url::Url;
 use zpm::machine::Cache;
@@ -118,23 +119,88 @@ pub fn roster_csv(rows: &[RosterRow]) -> String {
     csv
 }
 
-/// Fetches one of the organization's courses and everything its labs boot
-/// from, kept as it came for attendees. `tell` hears each image's progress.
+/// A prepared workshop kept on this computer, to host again offline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedWorkshop {
+    pub id: String,
+    pub title: String,
+    pub lectures: usize,
+}
+
+/// The workshops prepared on this computer, by title.
+pub fn saved() -> Vec<SavedWorkshop> {
+    saved_in(&home())
+}
+
+fn saved_in(home: &Path) -> Vec<SavedWorkshop> {
+    let mut saved: Vec<SavedWorkshop> = std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().into_string().ok()?;
+            let bundle = load_in(home, &id).ok()?;
+            Some(SavedWorkshop {
+                id,
+                title: bundle.course.title,
+                lectures: bundle.course.lectures.len(),
+            })
+        })
+        .collect();
+    saved.sort_by(|one, other| one.title.cmp(&other.title).then(one.id.cmp(&other.id)));
+    saved
+}
+
+/// A workshop's directory under `home`; its id is the bundle's course id,
+/// which intar makes, and never names another place.
+fn dir_in(home: &Path, id: &str) -> Result<PathBuf, String> {
+    let plain = !id.is_empty()
+        && id
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '-');
+    plain
+        .then(|| home.join(id))
+        .ok_or_else(|| format!("{id:?} is not a workshop"))
+}
+
+fn load_in(home: &Path, id: &str) -> Result<WorkshopBundleV1, String> {
+    let bytes = std::fs::read(dir_in(home, id)?.join("bundle.json"))
+        .map_err(|error| format!("The workshop could not be read: {error}"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("The workshop could not be read: {error}"))
+}
+
+fn save_in(home: &Path, bundle: &WorkshopBundleV1) -> Result<(), String> {
+    let dir = dir_in(home, &bundle.course.course_id)?;
+    let failed = |error: std::io::Error| format!("The workshop could not be kept: {error}");
+    private_dir(&dir).map_err(failed)?;
+    let bytes = serde_json::to_vec(bundle).map_err(|error| error.to_string())?;
+    // It holds the labs' solutions: for this computer's user alone.
+    write_private(&dir.join("bundle.json"), &bytes).map_err(failed)
+}
+
+/// Deletes a prepared workshop, its code and its roster. The images stay:
+/// other workshops share them.
+pub fn forget(id: &str) -> Result<(), String> {
+    std::fs::remove_dir_all(dir_in(&home(), id)?)
+        .map_err(|error| format!("The workshop could not be deleted: {error}"))
+}
+
+/// Fetches the picked lectures as one workshop and everything its labs boot
+/// from, and keeps both, so it can be hosted again without a network.
+/// `tell` hears each image's progress.
 pub async fn prepare(
     channel: &Subspace,
-    organization_id: &str,
-    course_id: &str,
+    title: &str,
+    picks: &[WorkshopPickV1],
     tell: &dyn Fn(u64, u64),
 ) -> Result<WorkshopBundleV1, String> {
     let bundle = channel
-        .workshop_bundle(organization_id, course_id)
+        .workshop_bundle(title, picks)
         .await
         .map_err(|error| match error {
-            subspace::Error::Refused { code, .. } if code == "workshop_unavailable" => {
-                "Hosting workshops is not available for your account yet.".to_owned()
-            }
             subspace::Error::Refused { status: 404, .. } => {
-                "Only an owner or admin of the organization can host its courses.".to_owned()
+                "A lecture you picked can no longer be hosted; pick again.".to_owned()
             }
             error => error.to_string(),
         })?;
@@ -163,12 +229,15 @@ pub async fn prepare(
             crate::pull::pull(channel, &cache, &machine, true, tell).await?;
         }
     }
+    save_in(&home(), &bundle)?;
     Ok(bundle)
 }
 
 /// A workshop being served: on its own thread and runtime, so serving images
 /// to a room never slows the app's own engine.
 pub struct Hosting {
+    /// The kept workshop served, by its id.
+    pub id: String,
     pub code: String,
     pub address: SocketAddr,
     pub workshop: Arc<Mutex<Workshop>>,
@@ -229,7 +298,7 @@ impl Drop for Hosting {
     }
 }
 
-/// The host's identity for a course's workshop, made once and kept, so a
+/// The host's identity for a workshop, made once and kept, so a
 /// restarted host keeps its code and its attendees.
 fn identity(dir: &Path) -> std::io::Result<HostIdentity> {
     let (certificate, key, secret) = (
@@ -250,11 +319,20 @@ fn identity(dir: &Path) -> std::io::Result<HostIdentity> {
         });
     }
     let identity = HostIdentity::generate().map_err(std::io::Error::other)?;
-    std::fs::create_dir_all(dir)?;
+    private_dir(dir)?;
     std::fs::write(&certificate, &identity.certificate)?;
     write_private(&key, &identity.key)?;
     write_private(&secret, identity.secret.to_string().as_bytes())?;
     Ok(identity)
+}
+
+/// A workshop's directory, readable by this computer's user alone.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -266,10 +344,15 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// Starts serving `bundle` to the local network.
-pub async fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
-    let dir = home().join(&bundle.course.course_id);
-    host_in(dir, cache().join("oci"), bundle).await
+/// Starts serving the prepared workshop `id` to the local network.
+pub async fn host(id: &str) -> Result<(String, Hosting), String> {
+    let home = home();
+    let bundle = load_in(&home, id)?;
+    let title = bundle.course.title.clone();
+    let hosting = host_in(dir_in(&home, id)?, cache().join("oci"), bundle)
+        .await
+        .map_err(|error| format!("The workshop could not be served on this network: {error}"))?;
+    Ok((title, hosting))
 }
 
 /// [`host`] with the workshop's files in `dir` and the blobs in `blobs`.
@@ -284,9 +367,23 @@ async fn host_in(
     let identity = identity(&dir)?;
     let code = identity.invite().code();
     let roster = dir.join("roster.json");
-    // ponytail: a new key per hosting, so a restarted host cannot open a
-    // shell in labs started before; keep it beside the identity if that hurts.
-    let key = RunKey::generate().map_err(std::io::Error::other)?;
+    // Kept beside the identity, so a restarted host still opens shells in
+    // labs started before.
+    let kept = dir.join("shell-key");
+    let key = match std::fs::read_to_string(&kept)
+        .ok()
+        .and_then(|text| RunKey::from_openssh(&text).ok())
+    {
+        Some(key) => key,
+        None => {
+            let key = RunKey::generate().map_err(std::io::Error::other)?;
+            let text = key.to_openssh().map_err(std::io::Error::other)?;
+            private_dir(&dir)?;
+            write_private(&kept, text.as_bytes())?;
+            key
+        }
+    };
+    let id = bundle.course.course_id.clone();
     let mut workshop = Workshop::new(bundle);
     workshop.host_key = Some(key.public_openssh.clone());
     if let Ok(saved) = std::fs::read(&roster) {
@@ -357,6 +454,7 @@ async fn host_in(
         .map_err(|_| std::io::Error::other("the workshop's server did not start"))??;
     let _ = std::fs::write(&remembered, port.to_string());
     Ok(Hosting {
+        id,
         code,
         address: SocketAddr::new(local_address().unwrap_or([127, 0, 0, 1].into()), port),
         workshop,
@@ -618,6 +716,8 @@ mod tests {
     async fn a_host_serves_from_inside_the_engines_runtime() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("dir");
+        // As intar answers today; one before kept `organizationId`, which
+        // is read past.
         let bundle: WorkshopBundleV1 = serde_json::from_value(serde_json::json!({
             "protocol": 1, "organizationId": "org", "expiresAtUnixMs": 1,
             "course": { "courseId": "course", "title": "Course", "bodyMarkdown": "", "lectures": [{
@@ -625,7 +725,25 @@ mod tests {
             }]}
         }))
         .expect("bundle");
-        let bundle_again = bundle.clone();
+        // Kept, it is listed, and hosted again from what was kept.
+        save_in(dir.path(), &bundle).expect("save");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode =
+                |path: PathBuf| std::fs::metadata(path).expect("kept").permissions().mode() & 0o777;
+            assert_eq!(mode(dir.path().join("course")), 0o700);
+            assert_eq!(mode(dir.path().join("course").join("bundle.json")), 0o600);
+        }
+        assert_eq!(
+            saved_in(dir.path()),
+            [SavedWorkshop {
+                id: "course".into(),
+                title: "Course".into(),
+                lectures: 1
+            }]
+        );
+        assert!(dir_in(dir.path(), "../elsewhere").is_err());
+        let bundle_again = load_in(dir.path(), "course").expect("load");
         let hosting = host_in(dir.path().join("course"), dir.path().join("oci"), bundle)
             .await
             .expect("host");
@@ -648,6 +766,7 @@ mod tests {
         );
         // Hosting it again right after stopping keeps who joined, though the
         // roster's two seconds were not up.
+        let key = hosting.key.public_openssh.clone();
         hosting.stop().await;
         let again = host_in(
             dir.path().join("course"),
@@ -656,6 +775,8 @@ mod tests {
         )
         .await
         .expect("host again");
+        // The same shell key, so labs started before still let it in.
+        assert_eq!(again.key.public_openssh, key);
         assert_eq!(
             roster(&again.workshop.lock().expect("roster"))
                 .iter()
