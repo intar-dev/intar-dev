@@ -164,6 +164,7 @@ pub struct Hosting {
     pub address: SocketAddr,
     pub workshop: Arc<Mutex<Workshop>>,
     relays: Arc<Relays>,
+    roster: PathBuf,
     /// What the host's shell logs in with; every attendee machine lets it in.
     key: RunKey,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -181,6 +182,20 @@ impl Hosting {
             .ok_or("This attendee has no lab running.")?;
         let (stream, host_keys) = self.relays.open(attendee, &machine).await?;
         Ok((machine, Target::over(stream, &self.key, host_keys)))
+    }
+
+    /// Sends `attendee` away: their app is signed out of the workshop at its
+    /// next call, and a restarted host does not take them back.
+    pub fn remove(&self, attendee: &str) -> Result<(), String> {
+        let mut workshop = self
+            .workshop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        workshop.remove(attendee);
+        self.relays.forget(attendee);
+        abydos::host::write_roster(&workshop, &self.roster).map_err(|error| {
+            format!("They are sent away, but would come back if the app restarts: {error}")
+        })
     }
 }
 
@@ -248,16 +263,43 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    raise_file_limit();
+    // The port the last hosting of this course had, so attendees whose host
+    // restarted find it where they left it.
+    let remembered = dir.join("port");
+    let last = std::fs::read_to_string(&remembered)
+        .ok()
+        .and_then(|port| port.trim().parse::<u16>().ok());
     let (listener, discovery) = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await?;
+        // A server stopped a moment ago may still hold its ports.
+        let mut listener = None;
+        let mut discovery = None;
+        for _ in 0..10 {
+            if listener.is_none()
+                && let Some(port) = last
+            {
+                listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.ok();
+            }
+            if discovery.is_none() {
+                discovery = tokio::net::UdpSocket::bind(("0.0.0.0", abydos::discovery::PORT))
+                    .await
+                    .ok();
+            }
+            if (listener.is_some() || last.is_none()) && discovery.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let listener = match listener {
+            Some(listener) => listener,
+            None => tokio::net::TcpListener::bind(("0.0.0.0", 0)).await?,
+        };
         // Another host on this computer answers already; attendees can
         // still join with the address.
-        let discovery = tokio::net::UdpSocket::bind(("0.0.0.0", abydos::discovery::PORT))
-            .await
-            .ok();
         std::io::Result::Ok((listener, discovery))
     })?;
     let port = listener.local_addr()?.port();
+    let _ = std::fs::write(&remembered, port.to_string());
     let running = runtime.block_on(async {
         serve(
             listener,
@@ -265,7 +307,7 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
                 identity,
                 workshop,
                 blobs: cache().join("oci"),
-                roster: Some(roster),
+                roster: Some(roster.clone()),
             },
         )
     })?;
@@ -288,9 +330,27 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
         address,
         workshop,
         relays,
+        roster,
         key,
         stop: Some(stop),
     })
+}
+
+/// Raises this process's open-file limit as far as macOS lets it: a room's
+/// connections and the blobs they read would pass the default 256.
+fn raise_file_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    // macOS refuses more than OPEN_MAX for an unlimited hard limit.
+    const OPEN_MAX: u64 = 10_240;
+    let mut limit = getrlimit(Resource::Nofile);
+    let most = limit
+        .maximum
+        .map_or(OPEN_MAX, |maximum| maximum.min(OPEN_MAX));
+    if limit.current.is_some_and(|current| current < most) {
+        limit.current = Some(most);
+        // A limit that stays low leaves the server's caps to hold the line.
+        let _ = setrlimit(Resource::Nofile, limit);
+    }
 }
 
 /// This computer's address on the local network: the one a packet to the
@@ -354,59 +414,80 @@ pub async fn join(code: &str, name: &str, address: Option<&str>) -> Result<Joine
                     the same wifi; guest networks often keep devices apart. You can also enter the host's address."
             .to_owned());
     }
-    let mut refusal = None;
+    // Every candidate is tried at once: one that answers slowly, or is not
+    // the host, holds up none of the others. Only the pinned host's TLS
+    // succeeds, so at most one join happens.
+    let mut tries = tokio::task::JoinSet::new();
     for candidate in candidates {
-        let Ok(base) = Url::parse(&format!("https://{candidate}")) else {
-            continue;
-        };
-        let Ok(url) = base.join("/workshop/join") else {
-            continue;
-        };
-        // A host whose certificate is not the pinned one fails here.
-        let response = match http
-            .post(url)
-            .json(&serde_json::json!({ "secret": invite.secret, "name": name }))
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => continue,
-        };
-        let status = response.status();
-        let answer: serde_json::Value = response.json().await.unwrap_or_default();
-        if !status.is_success() {
-            refusal = Some(match status.as_u16() {
-                403 => "That code is not this workshop's. Check the six words.".to_owned(),
-                429 => "Too many wrong codes were tried. Wait a minute and try again.".to_owned(),
-                _ => answer["error"]
-                    .as_str()
-                    .unwrap_or("The host refused to let you join.")
-                    .to_owned(),
-            });
-            continue;
-        }
-        let Some(access) = answer["access_token"].as_str() else {
-            continue;
-        };
-        let tokens = Tokens {
-            access_token: access.to_owned(),
-            refresh_token: answer["refresh_token"].as_str().map(str::to_owned),
-            expires_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
-                .unwrap_or(0)
-                + answer["expires_in"].as_u64().unwrap_or(0),
-        };
-        return Ok(Joined {
-            channel: Subspace::new(http.clone(), base.clone(), tokens),
-            host: candidate,
-            http,
-            base,
+        let (http, name, secret) = (http.clone(), name.to_owned(), invite.secret);
+        tries.spawn(async move {
+            tokio::time::timeout(TRY, try_join(http, candidate, secret, name))
+                .await
+                .unwrap_or(Err(None))
         });
+    }
+    let mut refusal = None;
+    while let Some(tried) = tries.join_next().await {
+        match tried {
+            Ok(Ok(joined)) => return Ok(joined),
+            Ok(Err(Some(reason))) => refusal = Some(reason),
+            Ok(Err(None)) | Err(_) => {}
+        }
     }
     Err(refusal.unwrap_or_else(|| {
         "No host on this network showed this workshop's certificate. Check the six words with the host.".to_owned()
     }))
+}
+
+/// How long one candidate host gets to answer a join.
+const TRY: Duration = Duration::from_secs(10);
+
+/// Joins at `candidate`: `Err(None)` when it is not the host (or did not
+/// answer), `Err(Some(_))` when the host refused.
+async fn try_join(
+    http: reqwest::Client,
+    candidate: String,
+    secret: u32,
+    name: String,
+) -> Result<Joined, Option<String>> {
+    let base = Url::parse(&format!("https://{candidate}")).map_err(|_| None)?;
+    let url = base.join("/workshop/join").map_err(|_| None)?;
+    // A host whose certificate is not the pinned one fails here.
+    let response = http
+        .post(url)
+        .json(&serde_json::json!({ "secret": secret, "name": name }))
+        .send()
+        .await
+        .map_err(|_| None)?;
+    let status = response.status();
+    let answer: serde_json::Value = response.json().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(Some(match status.as_u16() {
+            403 => "That code is not this workshop's. Check the six words.".to_owned(),
+            429 => "Too many joins were tried from this computer. Wait a minute and try again."
+                .to_owned(),
+            _ => answer["error"]
+                .as_str()
+                .unwrap_or("The host refused to let you join.")
+                .to_owned(),
+        }));
+    }
+    let access = answer["access_token"].as_str().ok_or(None)?;
+    let tokens = Tokens {
+        access_token: access.to_owned(),
+        refresh_token: answer["refresh_token"].as_str().map(str::to_owned),
+        expires_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+            + answer["expires_in"].as_u64().unwrap_or(0),
+    };
+    Ok(Joined {
+        channel: Subspace::new(http.clone(), base.clone(), tokens),
+        host: candidate,
+        http,
+        base,
+    })
 }
 
 /// How long the attendee waits before it dials the host again.

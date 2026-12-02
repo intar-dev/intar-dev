@@ -21,6 +21,7 @@ const bucket = env.VM_IMAGE_REGISTRY_BUCKET;
 /** A sweep clock two days ahead, so every object stored by a test is past the age guard. */
 const later = () => Date.now() + 2 * OCI_SWEEP_AGE_GUARD_MS;
 const USER = "sweep-user";
+const ORG = "sweep-org";
 const HOST = "sweep-host";
 
 let n = 0;
@@ -192,6 +193,15 @@ const ROOTS: Array<[string, () => Promise<{ keep: string[]; pins?: string }>]> =
     await env.DB.prepare(`INSERT INTO personal_image_preparations (user_id, host_id, credential_generation, request_key, access_json,
       images_json, expires_at) VALUES (?1, ?2, 1, 'k', '{}', ?3, ?4)`).bind(USER, HOST, JSON.stringify([prepared]), later() + 60_000).run();
     return { keep: await closure(prepared) };
+  }],
+  ["an unexpired workshop grant", async () => {
+    const [granted, spec] = [await image(), await specBlob(`w-${n++}`)];
+    await seedHost();
+    await env.DB.prepare("INSERT INTO organization (id, name, slug, created_at) VALUES (?1, 'Acme', 'acme', 0)").bind(ORG).run();
+    await env.DB.prepare(`INSERT INTO workshop_grants (id, user_id, organization_id, course_id, scenario_id, image_digest,
+      spec_digest, kino_digest, expires_at) VALUES ('w', ?1, ?2, 'course', 'acme/web', ?3, ?4, 'k', ?5)`)
+      .bind(USER, ORG, granted, spec, later() + 60_000).run();
+    return { keep: [...await closure(granted), key(spec)] };
   }],
   ["the Kino pins, current and previous", async () => {
     const [current, previous] = [await kino(), await kino()];

@@ -44,6 +44,14 @@ impl Relays {
             .insert(attendee, io);
     }
 
+    /// Drops `attendee`'s idle connection, as when they are sent away.
+    pub fn forget(&self, attendee: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(attendee);
+    }
+
     /// Opens a stream to `machine`'s SSH in `attendee`'s lab: the stream,
     /// and the machine's host keys as the attendee reported them.
     pub async fn open(

@@ -892,6 +892,27 @@ impl Jumper {
                         .when(row.seen_seconds_ago > 30, |line| {
                             line.child(kit::caption(p, format!("seen {} min ago", row.seen_seconds_ago.div_ceil(60))))
                         })
+                        .child({
+                            // They can join again with the code; the host sends
+                            // away someone who should not be here, or left.
+                            let attendee = row.id.clone();
+                            let remove = div()
+                                .id(("remove", position))
+                                .debug_selector(move || format!("remove-{position}"))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.muted))
+                                .child("Remove");
+                            Self::on_click(remove, cx, move |this, _| {
+                                this.state.error = None;
+                                this.send(Command::Workshop(WorkshopCall::Remove {
+                                    attendee: attendee.clone(),
+                                }));
+                            })
+                        })
                 });
                 column
                     .child(
@@ -1681,14 +1702,15 @@ impl Jumper {
                         .justify_end()
                         .gap_2()
                         .child(self.back_to_catalog(p, "back-card", Kind::Outline, Size::Medium, cx))
-                        .child({
+                        // A workshop's host keeps no recaps.
+                        .children(self.state.attending.is_none().then(|| {
                             let see = kit::button(p, "see-recap", Kind::Primary, Size::Medium, None, "See your recap", Some("arrow-right"));
                             let run_id = run.run_id.clone();
                             Self::on_click(see, cx, move |this, _| {
                                 let load = this.state.open_recap(&run_id);
                                 this.send(load);
                             })
-                        }),
+                        })),
                 );
             return body.child(
                 kit::panel(p)
@@ -2243,6 +2265,13 @@ mod tests {
                 attendee: "att-1".into()
             }))
         );
+        click(cx, "remove-0");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::Remove {
+                attendee: "att-1".into()
+            }))
+        );
         click(cx, "stop-hosting");
         assert_eq!(
             heard.try_recv().ok(),
@@ -2702,6 +2731,15 @@ mod tests {
         );
         assert!(view.read_with(cx, |view, _| view.state.screen
             == Screen::Recap("run-1".into())));
+    }
+
+    #[gpui::test]
+    fn a_workshop_run_offers_no_recap(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::Run(run(false));
+        state.attending = Some("10.0.0.2:4000".into());
+        let (_view, cx, _heard) = open(cx, state);
+        assert!(cx.debug_bounds("see-recap").is_none());
     }
 
     #[gpui::test]

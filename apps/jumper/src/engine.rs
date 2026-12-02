@@ -118,6 +118,8 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     local.stop().await;
                                     if matches!(event, Event::SignedOut) {
                                         channel = None;
+                                        // A signed-out app serves no workshop.
+                                        hosting = None;
                                         if let Some((own, _dialer)) = set_aside.take() {
                                             channel = own;
                                             event = Event::LeftWorkshop(Some("The workshop's host ended your place in it.".to_owned()));
@@ -158,6 +160,9 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         // ponytail: the tokens are forgotten here but stay valid on the
                         // server until they expire; revoke them once subspace can.
                         Command::SignOut => Event::SignedOut,
+                        // The workshop's channel is not the app's own: a sign-in now
+                        // would never reach the keychain, and Leave would drop it.
+                        Command::SignIn if set_aside.is_some() => Event::Failed("Leave the workshop before you sign in.".to_owned()),
                         Command::SignIn => match sign_in(&http, &base, &outbox).await {
                             Ok(signed_in) => {
                                 channel = Some(Arc::new(signed_in));
@@ -226,17 +231,8 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     }
                                 }
                             },
-                            WorkshopCall::Shell { attendee } => match &hosting {
-                                None => Event::Failed("This app hosts no workshop.".to_owned()),
-                                Some(served) => match served.shell(&attendee).await {
-                                    Ok((machine, target)) => {
-                                        // The window fits the grid to its size at its first paint.
-                                        let (terminal, changes) = terminal::open(&machine, target, Size { columns: 80, rows: 24 });
-                                        Event::Shell { attendee, terminal, changes }
-                                    }
-                                    Err(reason) => Event::Failed(reason),
-                                },
-                            },
+                            WorkshopCall::Shell { attendee } => shell(hosting.as_ref(), attendee).await,
+                            WorkshopCall::Remove { attendee } => remove(hosting.as_ref(), &attendee),
                             WorkshopCall::StopHosting => {
                                 hosting = None;
                                 Event::HostingStopped
@@ -308,6 +304,9 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     // empty once signed out, whether the learner or the server ended it.
                     if matches!(event, Event::SignedOut) {
                         channel = None;
+                        // A signed-out app serves no workshop: the next account
+                        // would see this one's code and roster.
+                        hosting = None;
                         local.stop().await;
                         // The host ended the workshop's sign-in, not the app's own.
                         if let Some((own, _dialer)) = set_aside.take() {
@@ -383,6 +382,13 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                         let answer = match command {
                                             Some(Command::Learn(call)) => learn(&learning, call).await,
                                             Some(Command::History(call)) => history(&learning, call).await,
+                                            // The host's own lab keeps starting while it serves.
+                                            Some(Command::Workshop(WorkshopCall::Shell { attendee })) => shell(hosting.as_ref(), attendee).await,
+                                            Some(Command::Workshop(WorkshopCall::Remove { attendee })) => remove(hosting.as_ref(), &attendee),
+                                            Some(Command::Workshop(WorkshopCall::StopHosting)) => {
+                                                hosting = None;
+                                                Event::HostingStopped
+                                            }
                                             other => {
                                                 let stop = !matches!(
                                                     other,
@@ -543,6 +549,48 @@ async fn run_event(
         // A run the server has closed is still the run to show.
         Err(Error::Refused { run: Some(run), .. }) => Event::Run(*run),
         Err(error) => failed(error),
+    }
+}
+
+/// A shell into `attendee`'s lab, as the event the UI gets.
+async fn shell(hosting: Option<&crate::workshop::Hosting>, attendee: String) -> Event {
+    let Some(served) = hosting else {
+        return Event::Failed("This app hosts no workshop.".to_owned());
+    };
+    match served.shell(&attendee).await {
+        Ok((machine, target)) => {
+            // The window fits the grid to its size at its first paint.
+            let (terminal, changes) = terminal::open(
+                &machine,
+                target,
+                Size {
+                    columns: 80,
+                    rows: 24,
+                },
+            );
+            Event::Shell {
+                attendee,
+                terminal,
+                changes,
+            }
+        }
+        Err(reason) => Event::Failed(reason),
+    }
+}
+
+/// Sends `attendee` away; the roster without them.
+fn remove(hosting: Option<&crate::workshop::Hosting>, attendee: &str) -> Event {
+    let Some(served) = hosting else {
+        return Event::Failed("This app hosts no workshop.".to_owned());
+    };
+    match served.remove(attendee) {
+        Ok(()) => Event::Roster(crate::workshop::roster(
+            &served
+                .workshop
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )),
+        Err(reason) => Event::Failed(reason),
     }
 }
 

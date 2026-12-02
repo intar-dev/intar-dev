@@ -13,6 +13,9 @@ use tokio::net::UdpSocket;
 pub const PORT: u16 = 47_652;
 const QUESTION: &[u8] = b"intar-workshop?1";
 const ANSWER: &str = "intar-workshop!1 ";
+/// The most servers one question collects: answers past it are noise, or
+/// someone answering to stall the join.
+const MAX_FOUND: usize = 16;
 
 /// Answers every question on `socket` with `server_port` until the socket
 /// fails. The host binds `socket` to `0.0.0.0:PORT`.
@@ -29,7 +32,8 @@ pub async fn answer(socket: UdpSocket, server_port: u16) -> std::io::Result<()> 
 }
 
 /// Asks the network for hosts and collects the servers that answer within
-/// `wait`, each once. `to` is where the question goes: the broadcast address
+/// `wait`: one per address, the first it answered with, and at most
+/// [`MAX_FOUND`]. `to` is where the question goes: the broadcast address
 /// and [`PORT`] in the app, a loopback port in tests.
 pub async fn ask(to: SocketAddr, wait: Duration) -> std::io::Result<Vec<SocketAddr>> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -51,10 +55,14 @@ pub async fn ask(to: SocketAddr, wait: Duration) -> std::io::Result<Vec<SocketAd
                     .ok()
                     .and_then(|text| text.strip_prefix(ANSWER))
                     .and_then(|port| port.parse::<u16>().ok());
-                if let Some(port) = port {
-                    let server = SocketAddr::new(from.ip(), port);
-                    if !found.contains(&server) {
-                        found.push(server);
+                if let Some(port) = port
+                    && !found
+                        .iter()
+                        .any(|server: &SocketAddr| server.ip() == from.ip())
+                {
+                    found.push(SocketAddr::new(from.ip(), port));
+                    if found.len() >= MAX_FOUND {
+                        return Ok(found);
                     }
                 }
             }
@@ -81,6 +89,22 @@ mod tests {
         tokio::spawn(answer(host, 8443));
         let found = ask(at, Duration::from_millis(300)).await.expect("ask");
         assert_eq!(found, vec![SocketAddr::new(at.ip(), 8443)]);
+        // A second server on the same address is not tried: one address
+        // cannot stall a join with answers.
+        let host = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
+        let at = host.local_addr().expect("address");
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 64];
+            while let Ok((_, from)) = host.recv_from(&mut buffer).await {
+                for port in [1, 2, 3] {
+                    let _ = host
+                        .send_to(format!("{ANSWER}{port}").as_bytes(), from)
+                        .await;
+                }
+            }
+        });
+        let found = ask(at, Duration::from_millis(300)).await.expect("ask");
+        assert_eq!(found, vec![SocketAddr::new(at.ip(), 1)]);
         // Nobody answering is an empty room, not an error.
         let silent = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
         let quiet = ask(

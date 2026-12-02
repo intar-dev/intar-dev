@@ -2,6 +2,8 @@ CREATE TABLE `workshop_grants` (
 	`id` text PRIMARY KEY NOT NULL,
 	`user_id` text NOT NULL,
 	`organization_id` text NOT NULL,
+	`course_id` text NOT NULL,
+	`scenario_id` text NOT NULL,
 	`image_digest` text NOT NULL,
 	`spec_digest` text NOT NULL,
 	`kino_digest` text NOT NULL,

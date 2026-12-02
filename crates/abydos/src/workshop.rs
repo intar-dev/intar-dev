@@ -175,7 +175,8 @@ impl Workshop {
         Ok((id, issued))
     }
 
-    /// New tokens for the holder of `refresh_token`. Each refresh replaces both.
+    /// A new access token for the holder of `refresh_token`. The refresh
+    /// token stays: the roster on disk keeps working after a restart.
     pub fn refresh(&mut self, refresh_token: &str) -> Result<Issued, Refusal> {
         let id = self
             .attendees
@@ -187,18 +188,22 @@ impl Workshop {
     }
 
     fn issue(&mut self, id: &str) -> Result<Issued, Refusal> {
-        let (access, refresh) = (random_token()?, random_token()?);
+        let access = random_token()?;
         let attendee = self
             .attendees
             .get_mut(id)
             .ok_or_else(|| Refusal::not_found("attendee"))?;
         attendee.access_token = Some(access.clone());
-        attendee.refresh_token = refresh.clone();
         Ok(Issued {
             access_token: access,
-            refresh_token: refresh,
+            refresh_token: attendee.refresh_token.clone(),
             expires_in: ACCESS_SECONDS,
         })
+    }
+
+    /// Sends an attendee away: their tokens stop working at once.
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.attendees.remove(id).is_some()
     }
 
     /// The attendee whose access token this is, marked as seen now.
@@ -416,13 +421,14 @@ impl Workshop {
     }
 
     /// Keeps the VMs' states for the roster and the learning panel. A report
-    /// names only this attendee's run and its machines.
+    /// names only this attendee's run and its machines. With the run, whether
+    /// this report solved it.
     pub fn report(
         &mut self,
         id: &str,
         run_id: &str,
         vms: Vec<VmStateV3>,
-    ) -> Result<LocalRunV1, Refusal> {
+    ) -> Result<(LocalRunV1, bool), Refusal> {
         let run = self.own_run(id, run_id)?;
         let view = self.view(id, &run)?;
         if !run.active {
@@ -458,14 +464,15 @@ impl Workshop {
             }
             run.clone()
         };
-        if solved.solved_at_ms.is_none() && self.learning_of(&solved)?.solved {
+        let now_solved = solved.solved_at_ms.is_none() && self.learning_of(&solved)?.solved;
+        if now_solved {
             let attendee = self.attendee(id)?;
             attendee.completed.insert(solved.lecture_id.clone());
             if let Some(run) = attendee.run.as_mut() {
                 run.solved_at_ms = Some(now_ms());
             }
         }
-        Ok(view)
+        Ok((view, now_solved))
     }
 
     pub fn learning(&mut self, id: &str, run_id: &str) -> Result<LocalRunLearningV1, Refusal> {
@@ -769,13 +776,14 @@ pub(crate) mod tests {
                 )
                 .is_err()
         );
-        workshop
+        let (_, solved) = workshop
             .report(
                 &id,
                 &run.run_id,
                 vec![vm(&id, &run.run_id, CheckStatus::Fail)],
             )
             .expect("report");
+        assert!(!solved);
         assert_eq!(
             workshop
                 .learning(&id, &run.run_id)
@@ -784,13 +792,15 @@ pub(crate) mod tests {
                 .status,
             "needs_repair"
         );
-        workshop
+        // The report that solves it says so, so the host saves it at once.
+        let (_, solved) = workshop
             .report(
                 &id,
                 &run.run_id,
                 vec![vm(&id, &run.run_id, CheckStatus::Pass)],
             )
             .expect("report");
+        assert!(solved);
         let learning = workshop.learning(&id, &run.run_id).expect("learning");
         assert!(learning.solved);
         assert_eq!(
@@ -867,8 +877,13 @@ pub(crate) mod tests {
         // The access token is gone; the refresh token brings the attendee back.
         assert_eq!(restarted.caller(&issued.access_token), None);
         let fresh = restarted.refresh(&issued.refresh_token).expect("refresh");
-        assert_eq!(restarted.caller(&fresh.access_token), Some(id));
-        // A refresh token works once.
+        assert_eq!(restarted.caller(&fresh.access_token), Some(id.clone()));
+        // The refresh token stays, so a roster saved before a refresh still
+        // takes the attendee back.
+        assert_eq!(fresh.refresh_token, issued.refresh_token);
+        // An attendee the host sent away is not taken back.
+        assert!(restarted.remove(&id));
+        assert_eq!(restarted.caller(&fresh.access_token), None);
         assert!(restarted.refresh(&issued.refresh_token).is_err());
     }
 }

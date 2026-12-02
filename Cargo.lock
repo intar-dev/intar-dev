@@ -4592,6 +4592,7 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "russh",
+ "rustix",
  "rustls",
  "serde_json",
  "sha2 0.11.3",

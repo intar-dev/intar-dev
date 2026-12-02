@@ -54,6 +54,10 @@ pub enum WorkshopCall {
     Shell {
         attendee: String,
     },
+    /// Send an attendee away, by their id.
+    Remove {
+        attendee: String,
+    },
     /// Join with the six-word code, at `address` or wherever a host answers.
     Join {
         code: String,
@@ -366,7 +370,10 @@ impl State {
                 | Event::Roster(_)
                 | Event::Shell { .. }
                 | Event::HostShells(_)
-        ) {
+        ) && self.screen != Screen::Loading
+        {
+            // What is said while the catalog loads, as why a workshop was
+            // left, stays until the learner moves on.
             self.error = None;
         }
         match event {
@@ -382,6 +389,10 @@ impl State {
                 // The next account's runs are not this one's.
                 self.history = None;
                 self.recap = None;
+                // The engine stopped serving with the sign-in.
+                self.hosting = None;
+                self.preparing = None;
+                self.roster.clear();
                 self.screen = Screen::SignedOut;
             }
             Event::Catalog(courses) => {
@@ -514,6 +525,9 @@ impl State {
                 // Only a preparation fails while one runs: the engine waits on it.
                 self.preparing = None;
                 self.screen = match std::mem::take(&mut self.screen) {
+                    // A workshop's first load that fails keeps the attendee in it:
+                    // signing in there would not be the app's own sign-in.
+                    Screen::Loading if self.attending.is_some() => Screen::Catalog,
                     // A failed sign-in or first load has nothing to show: start over.
                     Screen::Starting | Screen::SigningIn(_) | Screen::Loading => Screen::SignedOut,
                     // A refused start or read returns to where it came from.
@@ -1137,6 +1151,13 @@ mod tests {
         state.screen = Screen::Catalog;
         assert_eq!(state.host_course(), None);
         assert_eq!(state.screen, Screen::Host);
+        // Signing out stops serving: the next account sees none of it.
+        let mut signed_out = State {
+            hosting: state.hosting.clone(),
+            ..State::default()
+        };
+        signed_out.apply(Event::SignedOut);
+        assert_eq!(signed_out.hosting, None);
         state.apply(Event::HostingStopped);
         assert_eq!(
             (state.hosting.clone(), state.screen.clone()),
@@ -1164,10 +1185,15 @@ mod tests {
             (state.attending.as_deref(), state.catalog.len()),
             (Some("10.0.0.2:4000"), 0)
         );
+        // A first load the host fails stays in the workshop, not at Sign in.
+        state.apply(Event::Failed("busy".into()));
+        assert_eq!(state.screen, Screen::Catalog);
         assert_eq!(
             state.apply(Event::LeftWorkshop(Some("ended".into()))),
             Some(Command::LoadCatalog)
         );
+        // Why the workshop ended outlasts the catalog that loads after it.
+        state.apply(Event::Catalog(vec![]));
         assert_eq!(
             (state.attending.clone(), state.error.as_deref()),
             (None, Some("ended"))

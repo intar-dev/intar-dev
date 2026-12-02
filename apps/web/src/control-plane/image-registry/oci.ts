@@ -318,7 +318,18 @@ const LOCAL_RUN_VMS_SQL = `local_vms AS MATERIALIZED (
       JOIN member admin ON admin.organization_id = held.organization_id AND admin.user_id = held.user_id
      WHERE held.user_id = ?1 AND held.expires_at > cast(unixepoch('subsecond') * 1000 AS integer)
        AND admin.role IN ('owner', 'admin')
-       AND ${activeAccountSql("holder")})`;
+       AND ${activeAccountSql("holder")}
+       -- Only while the lab is still the organization's, enabled, and in the
+       -- course of the organization's catalog it was prepared from.
+       AND EXISTS (SELECT 1 FROM scenarios granted WHERE granted.id = held.scenario_id
+         AND granted.organization_id = held.organization_id AND granted.enabled = 1 AND granted.live_rev IS NOT NULL)
+       AND EXISTS (SELECT 1 FROM course_catalogs catalog,
+           json_each(catalog.catalog_json, '$.courses') course,
+           json_each(course.value, '$.lectures') lecture
+         WHERE catalog.organization_id = held.organization_id
+           AND json_extract(catalog.catalog_json, '$.version') = 2
+           AND json_extract(course.value, '$.courseId') = held.course_id
+           AND json_extract(lecture.value, '$.scenarioId') = held.scenario_id))`;
 
 /**
  * The token's host (?1, generation ?3), still enrolled as a current agent,

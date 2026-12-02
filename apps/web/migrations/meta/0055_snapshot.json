@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "b23a09a1-f082-4e59-ab02-77841e4aab60",
+  "id": "4df2e244-c64a-43b3-bb45-b0f7089d7ac9",
   "prevId": "b220b86d-b9e2-40c6-bc71-6a748b73bcf6",
   "tables": {
     "access_events": {
@@ -8247,6 +8247,20 @@
         },
         "organization_id": {
           "name": "organization_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "course_id": {
+          "name": "course_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "scenario_id": {
+          "name": "scenario_id",
           "type": "text",
           "primaryKey": false,
           "notNull": true,

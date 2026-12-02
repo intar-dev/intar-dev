@@ -394,6 +394,12 @@ impl Local {
             // the sessions it recorded.
             self.stopped = Some((run.clone(), machine.name.clone()));
             self.machine = None;
+            // Its port may be taken by anything now: the host's shell no
+            // longer reaches it.
+            *self
+                .reachable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         let status = status.filter(|status| self.last.as_ref() != Some(status));
         if let Some(status) = &status {

@@ -53,12 +53,12 @@ export async function workshopBundleRequest(
   if (!organizationId || !admin) return refuse(404, "course_not_found", "course not found");
   const catalog = await workerEnv.DB.prepare("SELECT catalog_json FROM course_catalogs WHERE organization_id = ?1")
     .bind(organizationId).first<{ catalog_json: string }>();
-  const course = catalog
-    ? (JSON.parse(catalog.catalog_json) as CourseCatalogSnapshotV2).courses.find((course) => course.courseId === courseId)
-    : undefined;
+  const snapshot = catalog ? JSON.parse(catalog.catalog_json) as CourseCatalogSnapshotV2 : null;
+  // Content access reads version 2 only; another version serves nothing.
+  const course = snapshot?.version === 2 ? snapshot.courses.find((course) => course.courseId === courseId) : undefined;
   if (!course) return refuse(404, "course_not_found", "course not found");
 
-  const grants: Array<{ image: string; spec: string; kino: string }> = [];
+  const grants: Array<{ scenarioId: string; image: string; spec: string; kino: string }> = [];
   const lectures = [];
   for (const lecture of course.lectures) {
     const base = { lectureId: lecture.lectureId, title: lecture.title, bodyMarkdown: lecture.bodyMarkdown };
@@ -86,12 +86,19 @@ export async function workshopBundleRequest(
           peers: revision.doc.machines.map((peer) => peer.name).filter((peer) => peer !== machine.name),
         }))
       : null;
-    // A lab whose images are not all built is listed, but cannot be run.
-    if (!revision || !machines || machines.some((machine) => !machine.image)) {
+    // A lab the organization cannot serve is read as a lecture; one whose
+    // images are not all built yet is listed as waiting for them.
+    if (!revision) {
+      lectures.push({ ...base, lab: null });
+      continue;
+    }
+    if (!machines || machines.some((machine) => !machine.image)) {
       lectures.push({ ...base, lab: null, waiting: true });
       continue;
     }
-    for (const machine of machines) grants.push({ image: machine.image!, spec: machine.spec, kino: machine.kino });
+    for (const machine of machines) {
+      grants.push({ scenarioId: revision.scenarioId, image: machine.image!, spec: machine.spec, kino: machine.kino });
+    }
     const { title, briefing, solution, hints, tasks } = revision.doc;
     lectures.push({
       ...base,
@@ -106,17 +113,17 @@ export async function workshopBundleRequest(
   }
 
   const expiresAt = Date.now() + WORKSHOP_GRANT_MS;
-  if (grants.length) {
-    await workerEnv.DB.batch([
-      // Each preparation replaces the last one of this course's organization.
-      workerEnv.DB.prepare("DELETE FROM workshop_grants WHERE user_id = ?1 AND organization_id = ?2")
-        .bind(caller.userId, organizationId),
-      ...grants.map((grant) => workerEnv.DB.prepare(
-        `INSERT INTO workshop_grants (id, user_id, organization_id, image_digest, spec_digest, kino_digest, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-      ).bind(crypto.randomUUID(), caller.userId, organizationId, grant.image, grant.spec, grant.kino, expiresAt)),
-    ]);
-  }
+  await workerEnv.DB.batch([
+    // Each preparation replaces the last one of this course, even with none:
+    // another course of the organization keeps its own.
+    workerEnv.DB.prepare("DELETE FROM workshop_grants WHERE user_id = ?1 AND organization_id = ?2 AND course_id = ?3")
+      .bind(caller.userId, organizationId, courseId),
+    ...grants.map((grant) => workerEnv.DB.prepare(
+      `INSERT INTO workshop_grants (id, user_id, organization_id, course_id, scenario_id, image_digest, spec_digest,
+         kino_digest, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+    ).bind(crypto.randomUUID(), caller.userId, organizationId, courseId, grant.scenarioId, grant.image, grant.spec,
+      grant.kino, expiresAt)),
+  ]);
   audit({
     event: "workshop.bundle",
     user_id: caller.userId,

@@ -92,8 +92,36 @@ describe("the workshop bundle", () => {
     expect(await pull(LEARNER, images.web!)).toBeNull();
     await env.DB.prepare("UPDATE member SET role = 'owner' WHERE id = 'm-admin'").run();
     expect(await pull(LEARNER, images.web!)).not.toBeNull();
+    // Only while the lab is enabled and still in the course it came from.
+    await env.DB.prepare("UPDATE scenarios SET enabled = 0 WHERE id = 'acme/web'").run();
+    expect(await pull(LEARNER, images.web!)).toBeNull();
+    await env.DB.prepare("UPDATE scenarios SET enabled = 1 WHERE id = 'acme/web'").run();
+    expect(await pull(LEARNER, images.web!)).not.toBeNull();
+    await env.DB.prepare(
+      `UPDATE course_catalogs SET catalog_json = json_set(catalog_json, '$.courses[0].lectures[0].scenarioId', 'acme/other')
+        WHERE organization_id = ?1`,
+    ).bind(ORG).run();
+    expect(await pull(LEARNER, images.web!)).toBeNull();
+    await env.DB.prepare(
+      `UPDATE course_catalogs SET catalog_json = json_set(catalog_json, '$.courses[0].lectures[0].scenarioId', 'acme/web')
+        WHERE organization_id = ?1`,
+    ).bind(ORG).run();
     await env.DB.prepare("UPDATE workshop_grants SET expires_at = 1").run();
     expect(await pull(LEARNER, images.web!)).toBeNull();
+  });
+
+  it("replaces only the prepared course's grants, even with none to give", async () => {
+    const admin = await token("admin", LEARNER);
+    expect((await bundle(admin)).status).toBe(200);
+    // Another course of the organization, prepared before.
+    await env.DB.prepare(
+      `INSERT INTO workshop_grants (id, user_id, organization_id, course_id, scenario_id, image_digest, spec_digest,
+         kino_digest, expires_at) VALUES ('other', ?1, ?2, 'other-course', 'acme/web', 'i', 's', 'k', 9999999999999)`,
+    ).bind(LEARNER, ORG).run();
+    await env.DB.prepare("UPDATE scenarios SET enabled = 0 WHERE id = 'acme/web'").run();
+    expect((await bundle(admin)).status).toBe(200);
+    const left = await env.DB.prepare("SELECT course_id FROM workshop_grants").all<{ course_id: string }>();
+    expect(left.results.map((row) => row.course_id)).toEqual(["other-course"]);
   });
 
   it("refuses members, other organizations, public courses and a closed flag", async () => {
@@ -112,7 +140,9 @@ describe("the workshop bundle", () => {
         WHERE organization_id = ?1`,
     ).bind(ORG).run();
     const body = await (await bundle(admin)).json() as { course: { lectures: Array<{ lab: unknown; waiting?: boolean }> } };
-    expect(body.course.lectures[0]).toMatchObject({ lab: null, waiting: true });
+    // It is read as a lecture: it is not waiting for anything.
+    expect(body.course.lectures[0]).toMatchObject({ lab: null });
+    expect(body.course.lectures[0]?.waiting).toBeUndefined();
     expect(await env.DB.prepare("SELECT count(*) AS n FROM workshop_grants").first("n")).toBe(0);
   });
 });

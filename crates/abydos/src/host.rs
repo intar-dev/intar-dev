@@ -9,14 +9,18 @@
 //! host's store by digest, and the attendee checks each against the digest
 //! its run names.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Form, Path, Request, State};
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::{DefaultBodyLimit, Form, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -29,8 +33,9 @@ use subspace::contract::{
     LocalRunAnswerV1, LocalRunHistoryV1, LocalRunLearningAnswerV1, LocalRunReportV1, RevealHintV1,
     SUBSPACE_PROTOCOL_VERSION, StartLocalRunV1,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -38,8 +43,16 @@ use crate::invite::{HostIdentity, same_secret};
 use crate::relay::Relays;
 use crate::workshop::{Refusal, Workshop};
 
-/// Failed joins the host takes per minute, from everyone together.
-const JOIN_FAILURES_PER_MINUTE: u32 = 20;
+/// Joins the host takes per minute from one address, right or wrong: a
+/// stranger guessing codes keeps nobody else out, and one attendee cannot
+/// fill the room.
+const JOINS_PER_MINUTE: u32 = 20;
+/// Connections open at once, from everyone and from one address. Each
+/// attendee holds a few: its pulls, its reports and the idle relay.
+const MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS_PER_PEER: usize = 32;
+/// The largest request body: a report of a lab's machines is far smaller.
+const MAX_BODY: usize = 512 * 1024;
 /// A TLS handshake that takes longer is dropped.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// The roster is written at most this often.
@@ -71,8 +84,16 @@ struct Host {
     blobs: PathBuf,
     roster: Option<PathBuf>,
     saved: Mutex<Option<Instant>>,
-    failures: Mutex<(Instant, u32)>,
+    joins: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     relays: Arc<Relays>,
+}
+
+/// Writes `workshop`'s roster to `path`, whole or not at all.
+pub fn write_roster(workshop: &Workshop, path: &std::path::Path) -> std::io::Result<()> {
+    let bytes = workshop.save().map_err(std::io::Error::other)?;
+    let part = path.with_extension("part");
+    std::fs::write(&part, bytes)?;
+    std::fs::rename(&part, path)
 }
 
 impl Host {
@@ -93,14 +114,7 @@ impl Host {
         if !now && saved.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
             return;
         }
-        let Ok(bytes) = self.workshop().save() else {
-            return;
-        };
-        let part = path.with_extension("part");
-        if std::fs::write(&part, bytes)
-            .and_then(|()| std::fs::rename(&part, path))
-            .is_ok()
-        {
+        if write_roster(&self.workshop(), path).is_ok() {
             *saved = Some(Instant::now());
         }
     }
@@ -169,13 +183,13 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
         blobs: options.blobs,
         roster: options.roster,
         saved: Mutex::new(None),
-        failures: Mutex::new((Instant::now(), 0)),
+        joins: Mutex::new(HashMap::new()),
         relays: relays.clone(),
     });
     let app = router(host);
     let tls = TlsListener::start(listener, TlsAcceptor::from(Arc::new(config)), address);
     let task = tokio::spawn(async move {
-        let _ = axum::serve(tls, app).await;
+        let _ = axum::serve(tls, app.into_make_service_with_connect_info::<Peer>()).await;
     });
     Ok(Running {
         address,
@@ -215,6 +229,7 @@ fn router(host: Arc<Host>) -> axum::Router {
         )
         .route("/v2/{*path}", get(blob))
         .route(crate::relay::PATH, get(relay))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(host)
 }
 
@@ -253,32 +268,33 @@ struct Join {
     name: String,
 }
 
-async fn join(State(host): State<Arc<Host>>, Json(body): Json<Join>) -> Response {
-    {
-        let mut failures = host
-            .failures
+async fn join(
+    State(host): State<Arc<Host>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Json(body): Json<Join>,
+) -> Response {
+    let admitted = admit(
+        &mut host
+            .joins
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if failures.0.elapsed() > Duration::from_secs(60) {
-            *failures = (Instant::now(), 0);
-        }
-        if failures.1 >= JOIN_FAILURES_PER_MINUTE {
-            return refused(Refusal {
-                status: 429,
-                code: "too_many_joins",
-                message: "too many wrong codes; wait a minute".into(),
-                run: None,
-            });
-        }
-        if !same_secret(body.secret, host.secret) {
-            failures.1 += 1;
-            return refused(Refusal {
-                status: 403,
-                code: "wrong_code",
-                message: "that is not this workshop's code".into(),
-                run: None,
-            });
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        peer,
+    );
+    if !admitted {
+        return refused(Refusal {
+            status: 429,
+            code: "too_many_joins",
+            message: "too many joins from this computer; wait a minute".into(),
+            run: None,
+        });
+    }
+    if !same_secret(body.secret, host.secret) {
+        return refused(Refusal {
+            status: 403,
+            code: "wrong_code",
+            message: "that is not this workshop's code".into(),
+            run: None,
+        });
     }
     let joined = host.workshop().join(&body.name);
     host.save(true);
@@ -290,6 +306,14 @@ async fn join(State(host): State<Arc<Host>>, Json(body): Json<Join>) -> Response
             "expires_in": issued.expires_in,
         })
     }))
+}
+
+/// Counts a join from `peer`; false once it tried too often this minute.
+fn admit(joins: &mut HashMap<IpAddr, (Instant, u32)>, peer: IpAddr) -> bool {
+    joins.retain(|_, (since, _)| since.elapsed() <= Duration::from_secs(60));
+    let tried = joins.entry(peer).or_insert((Instant::now(), 0));
+    tried.1 += 1;
+    tried.1 <= JOINS_PER_MINUTE
 }
 
 #[derive(Deserialize)]
@@ -308,7 +332,8 @@ async fn refresh(State(host): State<Arc<Host>>, Form(form): Form<RefreshForm>) -
             run: None,
         }),
     };
-    host.save(true);
+    // Nothing to save: a refresh keeps the refresh token, and access tokens
+    // are not kept on disk.
     answer(refreshed)
 }
 
@@ -421,8 +446,9 @@ async fn report(
         Err(refusal) => return refused(refusal),
     };
     let reported = host.workshop().report(&id, &run, body.vms);
-    host.save(false);
-    run_answer(reported)
+    // A solve is saved at once; the reports between are saved now and then.
+    host.save(matches!(reported, Ok((_, true))));
+    run_answer(reported.map(|(run, _)| run))
 }
 
 async fn learning(
@@ -530,20 +556,91 @@ async fn blob(
         .into_response()
 }
 
+/// The address a request came from.
+#[derive(Clone, Copy, Debug)]
+struct Peer(IpAddr);
+
+impl Connected<axum::serve::IncomingStream<'_, TlsListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Peer {
+        Peer(stream.remote_addr().ip())
+    }
+}
+
+/// A TLS connection that holds its places under the caps until it closes.
+struct Conn {
+    tls: TlsStream<tokio::net::TcpStream>,
+    _places: [OwnedSemaphorePermit; 2],
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tls).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.tls).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tls).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tls).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.tls).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tls.is_write_vectored()
+    }
+}
+
 /// Accepts TCP connections and finishes their TLS handshakes apart, so a slow
-/// or silent client holds up nobody else.
+/// or silent client holds up nobody else. A connection over the caps is
+/// closed at once, before its handshake.
 struct TlsListener {
-    accepted: mpsc::Receiver<(TlsStream<tokio::net::TcpStream>, SocketAddr)>,
+    accepted: mpsc::Receiver<(Conn, SocketAddr)>,
     address: SocketAddr,
 }
 
 impl TlsListener {
     fn start(listener: TcpListener, acceptor: TlsAcceptor, address: SocketAddr) -> TlsListener {
         let (sender, accepted) = mpsc::channel(64);
+        let everyone = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        // ponytail: one entry per address ever seen, never pruned; a LAN
+        // holds few. Prune idle entries if a room ever has thousands.
+        let mut peers: HashMap<IpAddr, Arc<Semaphore>> = HashMap::new();
         tokio::spawn(async move {
             loop {
                 let Ok((stream, peer)) = listener.accept().await else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let own = peers
+                    .entry(peer.ip())
+                    .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_PEER)))
+                    .clone();
+                let (Ok(own), Ok(all)) = (
+                    own.try_acquire_owned(),
+                    everyone.clone().try_acquire_owned(),
+                ) else {
                     continue;
                 };
                 let (acceptor, sender) = (acceptor.clone(), sender.clone());
@@ -551,7 +648,11 @@ impl TlsListener {
                     if let Ok(Ok(tls)) =
                         tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await
                     {
-                        let _ = sender.send((tls, peer)).await;
+                        let conn = Conn {
+                            tls,
+                            _places: [own, all],
+                        };
+                        let _ = sender.send((conn, peer)).await;
                     }
                 });
             }
@@ -561,7 +662,7 @@ impl TlsListener {
 }
 
 impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<tokio::net::TcpStream>;
+    type Io = Conn;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -574,5 +675,21 @@ impl axum::serve::Listener for TlsListener {
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         Ok(self.address)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_address_guessing_codes_keeps_no_one_else_out() {
+        let mut joins = HashMap::new();
+        let (stranger, attendee) = (IpAddr::from([10, 0, 0, 9]), IpAddr::from([10, 0, 0, 7]));
+        for _ in 0..JOINS_PER_MINUTE {
+            assert!(admit(&mut joins, stranger));
+        }
+        assert!(!admit(&mut joins, stranger));
+        assert!(admit(&mut joins, attendee));
     }
 }

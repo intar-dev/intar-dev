@@ -301,6 +301,9 @@ export const workshopGrants = sqliteTable(
     organizationId: text("organization_id")
       .notNull()
       .references(() => organization.id, { onDelete: "cascade" }),
+    /** The course prepared and the lab's scenario: a pull holds only while both are still served. */
+    courseId: text("course_id").notNull(),
+    scenarioId: text("scenario_id").notNull(),
     imageDigest: text("image_digest").notNull(),
     specDigest: text("spec_digest").notNull(),
     kinoDigest: text("kino_digest").notNull(),
