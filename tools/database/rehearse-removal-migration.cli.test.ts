@@ -62,7 +62,7 @@ describe("rehearsal entrypoint", () => {
       // The baseline production serves, and the migration that drops what
       // approval, rollback and play left.
       expect(evidence.baselineTags).toHaveLength(53);
-      expect(evidence.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_funny_nebula"]);
+      expect(evidence.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_fine_vulture"]);
       expect(evidence.appliedMigrationCount).toBe(56);
       expect(evidence.committedMigrationCount).toBe(56);
       expect(evidence.foreignKeyViolations).toBe(0);
