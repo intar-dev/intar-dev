@@ -10,7 +10,9 @@ use intar_contracts::guest::GUEST_CONTRACT;
 use intar_contracts::scenario::{MAX_READY_PER_MACHINE, MAX_TASKS_PER_MACHINE};
 use prost::Message as _;
 
-use crate::kino_v2::{GuestFrame, MAX_FRAME_BYTES, Phase, Report, Status, guest_frame};
+use crate::kino_v2::{
+    GuestFrame, MAX_FRAME_BYTES, PeerTasks, Phase, Report, Status, TaskIds, guest_frame,
+};
 
 const MESSAGE_BYTES: usize = 512;
 const READY_TAIL_BYTES: usize = 2048;
@@ -70,6 +72,55 @@ pub fn wake_frame(unix_ms: u64, seed: Vec<u8>) -> Vec<u8> {
     use crate::kino_v2::{HostFrame, Wake, host_frame};
     let body = HostFrame {
         frame: Some(host_frame::Frame::Wake(Wake { unix_ms, seed })),
+    }
+    .encode_to_vec();
+    let length = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    [length.to_be_bytes().as_slice(), &body].concat()
+}
+
+/// What a guest of a run learns of its peers, from each peer machine's lab
+/// (keyed by the name the guest sees): which finished their pre-checks,
+/// which failed verify, and which tasks passed.
+#[must_use]
+pub fn peer_tasks<'a>(peers: impl IntoIterator<Item = (&'a str, &'a VmLabV1)>) -> PeerTasks {
+    let mut out = PeerTasks::default();
+    for (machine, lab) in peers {
+        let mut ids: Vec<String> = lab
+            .tasks
+            .iter()
+            .filter(|task| task.status == CheckStatus::Pass || task.passed_at_unix_ms.is_some())
+            .map(|task| task.id.clone())
+            .collect();
+        if let Some(verify) = &lab.verify {
+            ids.extend(
+                verify
+                    .steps
+                    .iter()
+                    .filter(|step| step.post == CheckStatus::Pass)
+                    .map(|step| step.task_id.clone()),
+            );
+            if verify.pre_done {
+                out.pre_done.push(machine.to_owned());
+            }
+            if verify.done && !verify.passed {
+                out.failed.push(machine.to_owned());
+            }
+        }
+        if !ids.is_empty() {
+            ids.sort();
+            ids.dedup();
+            out.passed.insert(machine.to_owned(), TaskIds { ids });
+        }
+    }
+    out
+}
+
+/// `peers` as a host frame, length prefix included.
+#[must_use]
+pub fn peer_tasks_frame(peers: PeerTasks) -> Vec<u8> {
+    use crate::kino_v2::{HostFrame, host_frame};
+    let body = HostFrame {
+        frame: Some(host_frame::Frame::PeerTasks(peers)),
     }
     .encode_to_vec();
     let length = u32::try_from(body.len()).unwrap_or(u32::MAX);
@@ -344,5 +395,59 @@ mod tests {
                 .is_some_and(|failure| failure.len() <= FAILURE_BYTES)
         );
         assert!(lab.kino_version.len() <= NAME_BYTES);
+    }
+
+    #[test]
+    fn peer_tasks_carry_pre_done_failures_and_passed_steps() {
+        let server = decoded(Report {
+            verify: Some(Verify {
+                steps: vec![
+                    Step {
+                        task_id: "firewall-active".to_owned(),
+                        post: Status::Pass as i32,
+                        ..Step::default()
+                    },
+                    Step {
+                        task_id: "firewall-persists".to_owned(),
+                        post: Status::Pending as i32,
+                        ..Step::default()
+                    },
+                ],
+                pre_done: true,
+                ..Verify::default()
+            }),
+            ..report(Phase::Ready)
+        })
+        .lab;
+        let scanner = decoded(Report {
+            verify: Some(Verify {
+                done: true,
+                passed: false,
+                ..Verify::default()
+            }),
+            ..report(Phase::Ready)
+        })
+        .lab;
+        let peers = peer_tasks([("server", &server), ("scanner", &scanner)]);
+        assert_eq!(peers.pre_done, vec!["server".to_owned()]);
+        assert_eq!(peers.failed, vec!["scanner".to_owned()]);
+        assert_eq!(
+            peers.passed.get("server").map(|tasks| tasks.ids.clone()),
+            Some(vec!["firewall-active".to_owned()])
+        );
+        assert!(!peers.passed.contains_key("scanner"));
+
+        // The frame is what Kino reads: a length prefix, then a HostFrame.
+        let frame = peer_tasks_frame(peers.clone());
+        let (length, body) = frame.split_at(4);
+        assert_eq!(
+            u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize,
+            body.len()
+        );
+        let decoded = crate::kino_v2::HostFrame::decode(body).map(|frame| frame.frame);
+        assert!(matches!(
+            decoded,
+            Ok(Some(crate::kino_v2::host_frame::Frame::PeerTasks(sent))) if sent == peers
+        ));
     }
 }
