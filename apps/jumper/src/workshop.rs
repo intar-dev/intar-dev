@@ -173,9 +173,10 @@ fn load_in(home: &Path, id: &str) -> Result<WorkshopBundleV1, String> {
 fn save_in(home: &Path, bundle: &WorkshopBundleV1) -> Result<(), String> {
     let dir = dir_in(home, &bundle.course.course_id)?;
     let failed = |error: std::io::Error| format!("The workshop could not be kept: {error}");
-    std::fs::create_dir_all(&dir).map_err(failed)?;
+    private_dir(&dir).map_err(failed)?;
     let bytes = serde_json::to_vec(bundle).map_err(|error| error.to_string())?;
-    std::fs::write(dir.join("bundle.json"), bytes).map_err(failed)
+    // It holds the labs' solutions: for this computer's user alone.
+    write_private(&dir.join("bundle.json"), &bytes).map_err(failed)
 }
 
 /// Deletes a prepared workshop, its code and its roster. The images stay:
@@ -318,11 +319,20 @@ fn identity(dir: &Path) -> std::io::Result<HostIdentity> {
         });
     }
     let identity = HostIdentity::generate().map_err(std::io::Error::other)?;
-    std::fs::create_dir_all(dir)?;
+    private_dir(dir)?;
     std::fs::write(&certificate, &identity.certificate)?;
     write_private(&key, &identity.key)?;
     write_private(&secret, identity.secret.to_string().as_bytes())?;
     Ok(identity)
+}
+
+/// A workshop's directory, readable by this computer's user alone.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -368,7 +378,7 @@ async fn host_in(
         None => {
             let key = RunKey::generate().map_err(std::io::Error::other)?;
             let text = key.to_openssh().map_err(std::io::Error::other)?;
-            std::fs::create_dir_all(&dir)?;
+            private_dir(&dir)?;
             write_private(&kept, text.as_bytes())?;
             key
         }
@@ -717,6 +727,13 @@ mod tests {
         .expect("bundle");
         // Kept, it is listed, and hosted again from what was kept.
         save_in(dir.path(), &bundle).expect("save");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode =
+                |path: PathBuf| std::fs::metadata(path).expect("kept").permissions().mode() & 0o777;
+            assert_eq!(mode(dir.path().join("course")), 0o700);
+            assert_eq!(mode(dir.path().join("course").join("bundle.json")), 0o600);
+        }
         assert_eq!(
             saved_in(dir.path()),
             [SavedWorkshop {
