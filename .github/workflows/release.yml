@@ -102,7 +102,7 @@ jobs:
           namespace-cache: "false"
       - name: Run checks
         if: matrix.ci_passed != true && matrix.project != 'intar-desktop'
-        run: cuenv task verify
+        run: cuenv task verify-release
       - name: Run the app's Clippy
         if: matrix.ci_passed != true && matrix.project == 'intar-desktop'
         run: cuenv task clippy-app

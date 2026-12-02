@@ -273,13 +273,14 @@ _agentCache: {
 		// that run or, for inputs main had not changed, in the pull request's.
 		// A commit CI never passed there, such as one dispatched by hand, runs
 		// the gate here.
-		// The workspace gate is the rust lane's, on Linux; the app's is its own
+		// The workspace gate is the rust lane's, on Linux, without the desktop
+		// app, whose libraries the release runners lack; the app's is its own
 		// lane's, on a Mac.
 		if !#dryRun {
 			gha.#Run & {
 				name:  "Run checks"
 				if:    "matrix.ci_passed != true && matrix.project != 'intar-desktop'"
-				#task: "verify"
+				#task: "verify-release"
 			}
 		},
 		if !#dryRun {
