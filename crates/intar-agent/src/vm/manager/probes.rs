@@ -118,11 +118,14 @@ pub(super) async fn handle_guest_report_stream(
     inner: Arc<Inner>,
     target: &ReportTarget,
     first_report_ms: &std::sync::Mutex<Option<u64>>,
-    mut stream: tokio::net::UnixStream,
+    stream: tokio::net::UnixStream,
 ) -> Result<()> {
     use std::io::ErrorKind;
     use tokio::io::AsyncReadExt as _;
 
+    let (mut stream, write) = stream.into_split();
+    let relay = tokio::spawn(relay_peer_tasks(Arc::clone(&inner), target.clone(), write));
+    let _relay = AbortOnDrop(relay);
     loop {
         let mut len_buf = [0_u8; 4];
         match stream.read_exact(&mut len_buf).await {
@@ -151,6 +154,123 @@ pub(super) async fn handle_guest_report_stream(
         }
         apply_guest_update(&inner, update).await?;
     }
+}
+
+#[cfg(target_os = "linux")]
+struct AbortOnDrop(JoinHandle<()>);
+
+#[cfg(target_os = "linux")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Tell the guest what its run's other machines report (`PeerTasks`): Kino's
+/// verify waits on it for its pre barrier and its peers' tasks. Sent on
+/// connect and whenever a peer's report changes it.
+#[cfg(target_os = "linux")]
+async fn relay_peer_tasks(
+    inner: Arc<Inner>,
+    target: ReportTarget,
+    mut write: tokio::net::unix::OwnedWriteHalf,
+) {
+    use intar_kino_proto::host::{peer_tasks, peer_tasks_frame};
+    use intar_kino_proto::kino_v2::PeerTasks;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::sync::broadcast::error::RecvError;
+
+    // Subscribe before reading the stores, so no report falls between.
+    let mut updates = inner.guest_reports_tx.subscribe();
+    let mut labs = stored_peer_labs(&inner, &target).await;
+    let mut sent = PeerTasks::default();
+    loop {
+        let machines = peer_machines(&inner, &target).await;
+        // A lab counts only for the peer's current generation: a VM
+        // recreated in the same run must not inherit its predecessor's.
+        let peers = peer_tasks(labs.iter().filter_map(|(vm, (generation, lab))| {
+            let (machine, current) = machines.get(vm)?;
+            (current == generation).then_some((machine.as_str(), lab))
+        }));
+        if peers != sent {
+            if let Err(error) = write.write_all(&peer_tasks_frame(peers.clone())).await {
+                warn!(error = %error, vm = target.vm_name, "failed to send PeerTasks");
+                return;
+            }
+            sent = peers;
+        }
+        match updates.recv().await {
+            Ok(update) if update.run_id == target.run_id && update.vm_name != target.vm_name => {
+                labs.insert(update.vm_name, (update.jail_generation, update.lab));
+            }
+            Ok(_) => {}
+            Err(RecvError::Lagged(_)) => labs = stored_peer_labs(&inner, &target).await,
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// The run's other VMs: their name in the scenario (what the guest sees) and
+/// their current jail generation.
+#[cfg(target_os = "linux")]
+async fn peer_machines(inner: &Inner, target: &ReportTarget) -> BTreeMap<String, (String, String)> {
+    inner
+        .states
+        .read()
+        .await
+        .iter()
+        .filter(|(vm_name, _)| **vm_name != target.vm_name)
+        .filter_map(|(vm_name, vm)| {
+            let details = vm.details.as_ref()?;
+            if details.run_id.as_deref() != Some(target.run_id.as_str()) {
+                return None;
+            }
+            Some((
+                vm_name.clone(),
+                (
+                    details.machine_name.clone()?,
+                    details.jail_generation.clone()?,
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// The newest lab each of the run's other VMs has reported: a report short
+/// of its ready commit, else the persisted one; each with its generation.
+#[cfg(target_os = "linux")]
+async fn stored_peer_labs(
+    inner: &Inner,
+    target: &ReportTarget,
+) -> BTreeMap<String, (String, VmLabV1)> {
+    let mut labs = BTreeMap::new();
+    for vm_name in peer_machines(inner, target).await.into_keys() {
+        let kept = inner.uncommitted_reports.lock().ok().and_then(|reports| {
+            reports
+                .get(&vm_name)
+                .filter(|report| report.run_id == target.run_id)
+                .map(|report| (report.jail_generation.clone(), report.lab.clone()))
+        });
+        let lab = match kept {
+            Some(lab) => Some(lab),
+            None => match inner.db.load_vm_lab(vm_name.clone()).await {
+                Ok(Some(row)) if row.run_id == target.run_id => {
+                    serde_json::from_str::<VmLabV1>(&row.lab_json)
+                        .ok()
+                        .map(|lab| (row.jail_generation, lab))
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    warn!(error = %error, vm = vm_name, "failed to load a peer's lab");
+                    None
+                }
+            },
+        };
+        if let Some(lab) = lab {
+            labs.insert(vm_name, lab);
+        }
+    }
+    labs
 }
 
 /// Record when the VMM was asked to boot, for `first_report_ms`.
