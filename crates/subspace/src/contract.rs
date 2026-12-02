@@ -58,6 +58,10 @@ pub struct LocalRunV1 {
     pub execution_id: Option<String>,
     pub generation: Option<u64>,
     pub machines: Vec<LocalRunMachineV1>,
+    /// More keys the run's machines let in, in OpenSSH form: a workshop
+    /// host's, for its shell into the lab. intar names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_authorized_keys: Vec<String>,
 }
 
 /// One machine of a local run.

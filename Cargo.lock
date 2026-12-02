@@ -9,6 +9,8 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bip39",
+ "hyper",
+ "hyper-util",
  "intar-contracts",
  "rcgen",
  "reqwest",

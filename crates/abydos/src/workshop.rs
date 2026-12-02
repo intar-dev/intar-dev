@@ -319,7 +319,24 @@ impl Workshop {
                     peers: machine.peers.clone(),
                 })
                 .collect(),
+            extra_authorized_keys: self.host_key.iter().cloned().collect(),
         })
+    }
+
+    /// The machine of `attendee`'s running lab that the host's shell opens:
+    /// the first with a terminal. A cluster's nodes have none.
+    pub fn shell_machine(&self, attendee: &str) -> Option<String> {
+        let run = self
+            .attendees
+            .get(attendee)?
+            .run
+            .as_ref()
+            .filter(|run| run.active)?;
+        let (_, lab) = self.lab(&run.scenario_id)?;
+        lab.machines
+            .iter()
+            .find(|machine| machine.terminal)
+            .map(|machine| machine.name.clone())
     }
 
     /// Starts a run of a lab, ending the attendee's last one. Starting the

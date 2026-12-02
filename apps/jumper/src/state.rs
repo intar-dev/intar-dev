@@ -50,6 +50,10 @@ pub enum WorkshopCall {
         course_id: String,
     },
     StopHosting,
+    /// Open a shell in an attendee's lab, by the attendee's id.
+    Shell {
+        attendee: String,
+    },
     /// Join with the six-word code, at `address` or wherever a host answers.
     Join {
         code: String,
@@ -157,6 +161,14 @@ pub enum Event {
     },
     /// Back to the app's own sign-in, with why when the host ended it.
     LeftWorkshop(Option<String>),
+    /// The host's shell into an attendee's lab, by the attendee's id.
+    Shell {
+        attendee: String,
+        terminal: Terminal,
+        changes: UnboundedReceiver<()>,
+    },
+    /// How many of the host's shells are open in this attendee's lab.
+    HostShells(usize),
 }
 
 /// The run's machine on this computer, from its start to what its lab reports.
@@ -270,6 +282,8 @@ pub struct State {
     pub roster: Vec<RosterRow>,
     /// The host this app attends a workshop at.
     pub attending: Option<String>,
+    /// The host's shells open in this app's lab.
+    pub host_shells: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,6 +364,8 @@ impl State {
                 | Event::Restart
                 | Event::WorkshopPreparing { .. }
                 | Event::Roster(_)
+                | Event::Shell { .. }
+                | Event::HostShells(_)
         ) {
             self.error = None;
         }
@@ -454,6 +470,9 @@ impl State {
                 self.screen = Screen::Host;
             }
             Event::Roster(rows) => self.roster = rows,
+            // The window keeps the shell's view.
+            Event::Shell { .. } => {}
+            Event::HostShells(open) => self.host_shells = open,
             Event::HostingStopped => {
                 self.hosting = None;
                 self.preparing = None;
@@ -471,6 +490,7 @@ impl State {
             }
             Event::LeftWorkshop(reason) => {
                 self.attending = None;
+                self.host_shells = 0;
                 self.machine = None;
                 self.stage = 0;
                 self.catalog.clear();
@@ -676,6 +696,7 @@ mod tests {
 
     fn run(active: bool) -> LocalRunV1 {
         LocalRunV1 {
+            extra_authorized_keys: Vec::new(),
             run_id: "run-1".into(),
             scenario_id: "intar/web".into(),
             state: "provisioning".into(),

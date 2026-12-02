@@ -10,11 +10,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use abydos::host::{HostOptions, serve};
 use abydos::invite::{HostIdentity, Invite};
+use abydos::relay::Relays;
 use abydos::workshop::Workshop;
 use subspace::contract::{LocalRunMachineV1, WorkshopBundleV1};
 use subspace::{Subspace, Tokens};
 use url::Url;
 use zpm::machine::Cache;
+
+use crate::local::Reachable;
+use crate::terminal::{RunKey, Target};
 
 /// How long an attendee listens for hosts.
 const ASK: Duration = Duration::from_millis(1500);
@@ -35,7 +39,10 @@ fn cache() -> PathBuf {
 /// One attendee as the host's roster shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterRow {
+    pub id: String,
     pub name: String,
+    /// A lab runs that the host's shell can open.
+    pub shell: bool,
     /// The lecture they run a lab of.
     pub lecture: Option<String>,
     pub passed: usize,
@@ -67,6 +74,8 @@ pub fn roster(workshop: &Workshop) -> Vec<RosterRow> {
             });
             let checks = learning.as_ref().map(|learning| &learning.checks);
             RosterRow {
+                id: attendee.id.clone(),
+                shell: workshop.shell_machine(&attendee.id).is_some(),
                 name: attendee.name.clone(),
                 lecture,
                 passed: checks.map_or(0, |checks| {
@@ -137,7 +146,25 @@ pub struct Hosting {
     pub code: String,
     pub address: SocketAddr,
     pub workshop: Arc<Mutex<Workshop>>,
+    relays: Arc<Relays>,
+    /// What the host's shell logs in with; every attendee machine lets it in.
+    key: RunKey,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Hosting {
+    /// Opens a way to the SSH of `attendee`'s lab machine: its name, and
+    /// where to log in.
+    pub async fn shell(&self, attendee: &str) -> Result<(String, Target), String> {
+        let machine = self
+            .workshop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shell_machine(attendee)
+            .ok_or("This attendee has no lab running.")?;
+        let (stream, host_keys) = self.relays.open(attendee, &machine).await?;
+        Ok((machine, Target::over(stream, &self.key, host_keys)))
+    }
 }
 
 impl Drop for Hosting {
@@ -191,7 +218,11 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
     let identity = identity(&dir)?;
     let code = identity.invite().code();
     let roster = dir.join("roster.json");
+    // ponytail: a new key per hosting, so a restarted host cannot open a
+    // shell in labs started before; keep it beside the identity if that hurts.
+    let key = RunKey::generate().map_err(std::io::Error::other)?;
     let mut workshop = Workshop::new(bundle);
+    workshop.host_key = Some(key.public_openssh.clone());
     if let Ok(saved) = std::fs::read(&roster) {
         // A roster that cannot be read starts the room empty.
         let _ = workshop.restore(&saved);
@@ -222,7 +253,7 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
         )
     })?;
     let address = SocketAddr::new(local_address().unwrap_or([127, 0, 0, 1].into()), port);
-    let workshop = running.workshop.clone();
+    let (workshop, relays) = (running.workshop.clone(), running.relays.clone());
     let (stop, stopped) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("jumper-workshop".into())
@@ -239,6 +270,8 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
         code,
         address,
         workshop,
+        relays,
+        key,
         stop: Some(stop),
     })
 }
@@ -261,14 +294,26 @@ fn pinned(invite: &Invite) -> Result<reqwest::Client, String> {
         .map_err(|error| error.to_string())
 }
 
+/// A workshop this app joined.
+pub struct Joined {
+    pub channel: Subspace,
+    /// The host's address.
+    pub host: String,
+    /// The client that pins the host's certificate, and the host's URL.
+    http: reqwest::Client,
+    base: Url,
+}
+
+impl Joined {
+    /// What [`attend`] dials the host with.
+    pub fn dialer(&self) -> (reqwest::Client, Url) {
+        (self.http.clone(), self.base.clone())
+    }
+}
+
 /// Joins the workshop `code` names as `name`: at `address` when given, else
-/// at whichever host on the network shows the pinned certificate. The
-/// channel to the host, and its address.
-pub async fn join(
-    code: &str,
-    name: &str,
-    address: Option<&str>,
-) -> Result<(Subspace, String), String> {
+/// at whichever host on the network shows the pinned certificate.
+pub async fn join(code: &str, name: &str, address: Option<&str>) -> Result<Joined, String> {
     let invite = Invite::parse(code).map_err(|error| error.to_string())?;
     let http = pinned(&invite)?;
     let candidates: Vec<String> = match address.map(str::trim).filter(|address| !address.is_empty())
@@ -331,9 +376,65 @@ pub async fn join(
                 .unwrap_or(0)
                 + answer["expires_in"].as_u64().unwrap_or(0),
         };
-        return Ok((Subspace::new(http.clone(), base, tokens), candidate));
+        return Ok(Joined {
+            channel: Subspace::new(http.clone(), base.clone(), tokens),
+            host: candidate,
+            http,
+            base,
+        });
     }
     Err(refusal.unwrap_or_else(|| {
         "No host on this network showed this workshop's certificate. Check the six words with the host.".to_owned()
     }))
+}
+
+/// How long the attendee waits before it dials the host again.
+const REDIAL: Duration = Duration::from_secs(2);
+
+/// Keeps an idle connection at the host for its shell, until aborted, and
+/// carries each one the host takes to the machine it names, when this app
+/// runs it (`reachable`). `shells` hears how many are open.
+pub async fn attend(
+    dialer: (reqwest::Client, Url),
+    channel: Arc<Subspace>,
+    reachable: Reachable,
+    shells: impl Fn(usize) + Send + Sync + 'static,
+) {
+    let (http, base) = dialer;
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shells = Arc::new(shells);
+    loop {
+        let token = channel.tokens().await.access_token;
+        let io = match abydos::relay::dial(&http, &base, &token).await {
+            Ok(io) => io,
+            Err(_) => {
+                // An expired token is refreshed by a call that is refused;
+                // the host's history is the cheapest. Offline, it fails too.
+                let _ = channel.history().await;
+                tokio::time::sleep(REDIAL).await;
+                continue;
+            }
+        };
+        let Ok((io, machine)) = abydos::relay::taken(io).await else {
+            tokio::time::sleep(REDIAL).await;
+            continue;
+        };
+        let found = reachable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(name, _, _)| *name == machine)
+            .map(|(_, port, keys)| (*port, keys.clone()));
+        let (open, shells) = (open.clone(), shells.clone());
+        tokio::spawn(async move {
+            let counted = found.is_some();
+            if counted {
+                shells(open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            }
+            let _ = abydos::relay::carry(io, found).await;
+            if counted {
+                shells(open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1);
+            }
+        });
+    }
 }

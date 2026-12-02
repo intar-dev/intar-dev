@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -35,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 use crate::invite::{HostIdentity, same_secret};
+use crate::relay::Relays;
 use crate::workshop::{Refusal, Workshop};
 
 /// Failed joins the host takes per minute, from everyone together.
@@ -59,6 +60,8 @@ pub struct Running {
     pub address: SocketAddr,
     /// The workshop as it changes, for the host's roster.
     pub workshop: Arc<Mutex<Workshop>>,
+    /// The attendees' idle connections, for the host's shell.
+    pub relays: Arc<Relays>,
     pub task: tokio::task::JoinHandle<()>,
 }
 
@@ -69,6 +72,7 @@ struct Host {
     roster: Option<PathBuf>,
     saved: Mutex<Option<Instant>>,
     failures: Mutex<(Instant, u32)>,
+    relays: Arc<Relays>,
 }
 
 impl Host {
@@ -158,6 +162,7 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
     let config = crate::tls::server_config(&options.identity)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let workshop = Arc::new(Mutex::new(options.workshop));
+    let relays = Arc::new(Relays::default());
     let host = Arc::new(Host {
         workshop: workshop.clone(),
         secret: options.identity.secret,
@@ -165,6 +170,7 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
         roster: options.roster,
         saved: Mutex::new(None),
         failures: Mutex::new((Instant::now(), 0)),
+        relays: relays.clone(),
     });
     let app = router(host);
     let tls = TlsListener::start(listener, TlsAcceptor::from(Arc::new(config)), address);
@@ -174,6 +180,7 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
     Ok(Running {
         address,
         workshop,
+        relays,
         task,
     })
 }
@@ -207,7 +214,37 @@ fn router(host: Arc<Host>) -> axum::Router {
             post(run_cli),
         )
         .route("/v2/{*path}", get(blob))
+        .route(crate::relay::PATH, get(relay))
         .with_state(host)
+}
+
+/// An attendee's idle connection for the host's shell (`crate::relay`).
+async fn relay(State(host): State<Arc<Host>>, mut request: Request) -> Response {
+    let id = match host.caller(request.headers()) {
+        Ok(id) => id,
+        Err(refusal) => return refused(refusal),
+    };
+    let asked = request
+        .headers()
+        .get(header::UPGRADE)
+        .is_some_and(|value| value.as_bytes() == crate::relay::PROTOCOL.as_bytes());
+    if !asked {
+        return StatusCode::UPGRADE_REQUIRED.into_response();
+    }
+    let upgrade = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        if let Ok(upgraded) = upgrade.await {
+            host.relays.park(id, hyper_util::rt::TokioIo::new(upgraded));
+        }
+    });
+    (
+        StatusCode::SWITCHING_PROTOCOLS,
+        [
+            (header::CONNECTION, "upgrade"),
+            (header::UPGRADE, crate::relay::PROTOCOL),
+        ],
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

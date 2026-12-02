@@ -13,11 +13,15 @@ base64.workspace = true
 bip39.workspace = true
 intar-contracts = { path = "../intar-contracts" }
 rcgen.workspace = true
+reqwest.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 ring.workspace = true
 rustls = { workspace = true, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 subspace = { path = "../subspace" }
+url.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -27,7 +31,6 @@ tokio-util = { workspace = true, features = ["io"] }
 reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 sha2.workspace = true
 tempfile.workspace = true
-url.workspace = true
 
 [lints]
 workspace = true

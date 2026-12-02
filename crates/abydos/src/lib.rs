@@ -14,5 +14,6 @@
 pub mod discovery;
 pub mod host;
 pub mod invite;
+pub mod relay;
 pub mod tls;
 pub mod workshop;

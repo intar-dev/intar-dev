@@ -60,6 +60,8 @@ struct Jumper {
     terminal: Option<Entity<TerminalView>>,
     /// The terminal just opened and has not been given the keyboard yet.
     focus_terminal: bool,
+    /// A hosted workshop's shell into an attendee's lab, by the attendee's id.
+    shell: Option<(String, Entity<TerminalView>)>,
     /// The sign-in link was copied; the button says so until the next event.
     copied: bool,
     /// The left button went down on the title bar: a move now drags the window.
@@ -165,6 +167,7 @@ impl Jumper {
             confirm_solution: false,
             terminal: None,
             focus_terminal: false,
+            shell: None,
             copied: false,
             moving: false,
             _subscriptions: subscriptions,
@@ -181,6 +184,19 @@ impl Jumper {
             // The terminal is a view of its own; it takes the keyboard when it opens.
             Event::Terminal(terminal, changes) => {
                 self.terminal = Some(cx.new(|cx| TerminalView::new(terminal, changes, cx)));
+                self.focus_terminal = true;
+                cx.notify();
+                return;
+            }
+            Event::Shell {
+                attendee,
+                terminal,
+                changes,
+            } => {
+                self.shell = Some((
+                    attendee,
+                    cx.new(|cx| TerminalView::new(terminal, changes, cx)),
+                ));
                 self.focus_terminal = true;
                 cx.notify();
                 return;
@@ -210,6 +226,9 @@ impl Jumper {
         }
         self.copied = false;
         self.joining = false;
+        if matches!(event, Event::HostingStopped) {
+            self.shell = None;
+        }
         let recap = matches!(event, Event::Recap(_));
         if let Some(next) = self.state.apply(event) {
             self.send(next);
@@ -439,6 +458,9 @@ impl Jumper {
                     .children(course.map(|course| kit::label(p, course).flex_none()))
                     .child(kit::status(color, word))
                     .child(badge)
+                    .when(self.state.host_shells > 0, |bar| {
+                        bar.child(kit::status(p.green, "Host connected"))
+                    })
                     .child(fill)
                     .children(connected)
                     .child(div().w(px(1.)).h(px(18.)).bg(rgb(p.border)))
@@ -518,6 +540,9 @@ impl Jumper {
                 bar.child(wordmark)
                     .child(div().flex().gap_1().child(catalog))
                     .child(kit::status(p.brand_text, format!("Workshop at {host}")))
+                    .when(self.state.host_shells > 0, |bar| {
+                        bar.child(kit::status(p.green, "Host connected"))
+                    })
                     .child(fill)
                     .children(connected)
                     .child(Self::on_click(leave, cx, |this, _| {
@@ -712,6 +737,56 @@ impl Jumper {
 
     /// The workshop this app hosts: its preparation, then its code and roster.
     fn host(&self, p: &Palette, cx: &Context<Self>) -> Div {
+        if let Some((attendee, view)) = &self.shell {
+            let name = self
+                .state
+                .roster
+                .iter()
+                .find(|row| &row.id == attendee)
+                .map_or_else(|| "An attendee".to_owned(), |row| row.name.clone());
+            let close = kit::button(
+                p,
+                "close-shell",
+                Kind::Outline,
+                Size::Small,
+                None,
+                "Close shell",
+                None,
+            );
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgb(term::BORDER))
+                .bg(rgb(term::BG))
+                .child(
+                    div()
+                        .h(px(42.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .bg(rgb(term::SURFACE))
+                        .border_b_1()
+                        .border_color(rgb(term::BORDER))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(MONO)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(term::TEXT))
+                                .child(format!("{name} \u{b7} {}", view.read(cx).machine())),
+                        )
+                        .child(Self::on_click(close, cx, |this, _| this.shell = None)),
+                )
+                .child(div().flex_1().min_h_0().child(view.clone()));
+        }
         let column = div().w(px(620.)).flex().flex_col().gap(px(24.));
         let back = kit::button(
             p,
@@ -788,6 +863,26 @@ impl Jumper {
                                 .child(kit::meta(p, row.lecture.clone().unwrap_or_else(|| "Not in a lab yet".to_owned()))),
                         )
                         .child(kit::label(p, progress).text_color(rgb(if row.solved { p.green } else { p.text })))
+                        .when(row.shell, |line| {
+                            let attendee = row.id.clone();
+                            let open = div()
+                                .id(("shell", position))
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Open shell");
+                            line.child(Self::on_click(open, cx, move |this, _| {
+                                this.state.error = None;
+                                this.send(Command::Workshop(WorkshopCall::Shell {
+                                    attendee: attendee.clone(),
+                                }));
+                            }))
+                        })
                         .when(row.seen_seconds_ago > 30, |line| {
                             line.child(kit::caption(p, format!("seen {} min ago", row.seen_seconds_ago.div_ceil(60))))
                         })
@@ -1751,7 +1846,12 @@ impl Jumper {
 impl Render for Jumper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        if let Some(view) = self.terminal.as_ref().filter(|_| self.focus_terminal) {
+        let focused = if self.state.screen == Screen::Host {
+            self.shell.as_ref().map(|(_, view)| view)
+        } else {
+            self.terminal.as_ref()
+        };
+        if let Some(view) = focused.filter(|_| self.focus_terminal) {
             window.focus(&view.focus_handle(cx), cx);
             self.focus_terminal = false;
         }
@@ -2040,6 +2140,7 @@ mod tests {
     #[gpui::test]
     fn the_end_confirm_closes_outside_and_ends_on_its_button(cx: &mut TestAppContext) {
         let run = LocalRunV1 {
+            extra_authorized_keys: Vec::new(),
             run_id: "run-1".into(),
             scenario_id: "intar/web".into(),
             state: "running".into(),
@@ -2108,6 +2209,7 @@ mod tests {
 
     fn run(active: bool) -> LocalRunV1 {
         LocalRunV1 {
+            extra_authorized_keys: Vec::new(),
             run_id: "run-1".into(),
             scenario_id: "intar/web".into(),
             state: "running".into(),

@@ -48,7 +48,9 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                 // While attending a workshop, `channel` is the host's and the app's
                 // own sign-in waits here, untouched: never written to the keychain
                 // as the host's, and never cleared by the host ending it.
-                let mut set_aside: Option<Option<Arc<Subspace>>> = None;
+                // With it, the dialer that keeps the host's shell reachable;
+                // it stops when the workshop is left.
+                let mut set_aside: Option<(Option<Arc<Subspace>>, Dialer)> = None;
                 // The workshop this app serves; dropping it stops the server.
                 let mut hosting: Option<crate::workshop::Hosting> = None;
                 let mut roster_at = std::time::Instant::now();
@@ -116,7 +118,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     local.stop().await;
                                     if matches!(event, Event::SignedOut) {
                                         channel = None;
-                                        if let Some(own) = set_aside.take() {
+                                        if let Some((own, _dialer)) = set_aside.take() {
                                             channel = own;
                                             event = Event::LeftWorkshop(Some("The workshop's host ended your place in it.".to_owned()));
                                         }
@@ -224,18 +226,38 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                     }
                                 }
                             },
+                            WorkshopCall::Shell { attendee } => match &hosting {
+                                None => Event::Failed("This app hosts no workshop.".to_owned()),
+                                Some(served) => match served.shell(&attendee).await {
+                                    Ok((machine, target)) => {
+                                        // The window fits the grid to its size at its first paint.
+                                        let (terminal, changes) = terminal::open(&machine, target, Size { columns: 80, rows: 24 });
+                                        Event::Shell { attendee, terminal, changes }
+                                    }
+                                    Err(reason) => Event::Failed(reason),
+                                },
+                            },
                             WorkshopCall::StopHosting => {
                                 hosting = None;
                                 Event::HostingStopped
                             }
                             WorkshopCall::Join { code, name, address } if hosting.is_none() => {
                                 match crate::workshop::join(&code, &name, address.as_deref()).await {
-                                    Ok((joined, host)) => {
+                                    Ok(joined) => {
                                         local.stop().await;
-                                        if set_aside.is_none() {
-                                            set_aside = Some(channel.take());
-                                        }
-                                        channel = Some(Arc::new(joined));
+                                        let own = match set_aside.take() {
+                                            Some((own, _dialer)) => own,
+                                            None => channel.take(),
+                                        };
+                                        let dialer = joined.dialer();
+                                        let host = joined.host.clone();
+                                        let attending = Arc::new(joined.channel);
+                                        let shells = outbox.clone();
+                                        let task = tokio::spawn(crate::workshop::attend(dialer, attending.clone(), local.reachable(), move |open| {
+                                            let _ = shells.send(Event::HostShells(open));
+                                        }));
+                                        set_aside = Some((own, Dialer(task)));
+                                        channel = Some(attending);
                                         Event::Joined { host }
                                     }
                                     Err(reason) => Event::Failed(reason),
@@ -244,7 +266,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                             WorkshopCall::Join { .. } => Event::Failed("Stop hosting before you join a workshop.".to_owned()),
                             WorkshopCall::Leave => {
                                 local.stop().await;
-                                if let Some(own) = set_aside.take() {
+                                if let Some((own, _dialer)) = set_aside.take() {
                                     channel = own;
                                 }
                                 Event::LeftWorkshop(None)
@@ -288,7 +310,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         channel = None;
                         local.stop().await;
                         // The host ended the workshop's sign-in, not the app's own.
-                        if let Some(own) = set_aside.take() {
+                        if let Some((own, _dialer)) = set_aside.take() {
                             channel = own;
                             event = Event::LeftWorkshop(Some("The workshop's host ended your place in it.".to_owned()));
                         }
@@ -521,5 +543,14 @@ async fn run_event(
         // A run the server has closed is still the run to show.
         Err(Error::Refused { run: Some(run), .. }) => Event::Run(*run),
         Err(error) => failed(error),
+    }
+}
+
+/// The task that keeps the host's shell reachable; it stops when dropped.
+struct Dialer(tokio::task::JoinHandle<()>);
+
+impl Drop for Dialer {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
