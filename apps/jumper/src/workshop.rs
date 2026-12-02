@@ -92,6 +92,23 @@ pub fn roster(workshop: &Workshop) -> Vec<RosterRow> {
         .collect()
 }
 
+/// The roster as CSV, for the host to keep after the workshop.
+pub fn roster_csv(rows: &[RosterRow]) -> String {
+    let field = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    let mut csv = String::from("name,lecture,tasks passed,tasks,solved\n");
+    for row in rows {
+        csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            field(&row.name),
+            field(row.lecture.as_deref().unwrap_or("")),
+            row.passed,
+            row.tasks,
+            row.solved
+        ));
+    }
+    csv
+}
+
 /// Fetches one of the organization's courses and everything its labs boot
 /// from, kept as it came for attendees. `tell` hears each image's progress.
 pub async fn prepare(
@@ -436,5 +453,28 @@ pub async fn attend(
                 shells(open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_roster_reads_back_as_csv() {
+        let row = RosterRow {
+            id: "a".into(),
+            name: "Ada \"the\" Lovelace, Countess".into(),
+            shell: false,
+            lecture: Some("Web".into()),
+            passed: 1,
+            tasks: 2,
+            solved: false,
+            seen_seconds_ago: 0,
+        };
+        assert_eq!(
+            roster_csv(&[row]),
+            "name,lecture,tasks passed,tasks,solved\n\"Ada \"\"the\"\" Lovelace, Countess\",\"Web\",1,2,false\n"
+        );
     }
 }

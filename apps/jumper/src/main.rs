@@ -52,6 +52,8 @@ struct Jumper {
     invite: [Entity<TextInput>; 3],
     /// A join was asked for; the button says so until the next event.
     joining: bool,
+    /// The roster was copied; the button says so until the next event.
+    exported: bool,
     /// The learner pressed End run and is asked whether they mean it.
     ending: bool,
     /// The learner asked for the full solution and is asked whether they mean it.
@@ -163,6 +165,7 @@ impl Jumper {
             search,
             invite,
             joining: false,
+            exported: false,
             ending: false,
             confirm_solution: false,
             terminal: None,
@@ -226,6 +229,8 @@ impl Jumper {
         }
         self.copied = false;
         self.joining = false;
+        // The roster refreshes every second, which is long enough to see it.
+        self.exported = false;
         if matches!(event, Event::HostingStopped) {
             self.shell = None;
         }
@@ -867,6 +872,7 @@ impl Jumper {
                             let attendee = row.id.clone();
                             let open = div()
                                 .id(("shell", position))
+                                .debug_selector(move || format!("shell-{position}"))
                                 .px_3()
                                 .py_1()
                                 .rounded_md()
@@ -927,7 +933,28 @@ impl Jumper {
                                 ),
                             )),
                     )
-                    .child(kit::label(p, plural(roster.len(), "attendee", "attendees")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(kit::label(p, plural(roster.len(), "attendee", "attendees")).flex_1())
+                            .when(!roster.is_empty(), |line| {
+                                let export = kit::button(
+                                    p,
+                                    "export-roster",
+                                    Kind::Outline,
+                                    Size::Small,
+                                    Some(if self.exported { "check" } else { "copy" }),
+                                    if self.exported { "Copied" } else { "Copy as CSV" },
+                                    None,
+                                );
+                                line.child(Self::on_click(export, cx, |this, cx| {
+                                    let csv = crate::workshop::roster_csv(&this.state.roster);
+                                    cx.write_to_clipboard(ClipboardItem::new_string(csv));
+                                    this.exported = true;
+                                }))
+                            }),
+                    )
                     .child(if roster.is_empty() {
                         kit::support(p, "Nobody joined yet.")
                     } else {
@@ -2175,6 +2202,71 @@ mod tests {
             Some(Command::EndRun {
                 run_id: "run-1".into()
             })
+        );
+    }
+
+    #[gpui::test]
+    fn a_host_shares_its_code_opens_a_shell_and_stops(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::Host;
+        state.hosting = Some(crate::state::HostingView {
+            course: "Web".into(),
+            code: "orbit maple rocket stone fever ladder".into(),
+            address: "10.0.0.2:4000".into(),
+        });
+        state.roster = vec![crate::state::RosterRow {
+            id: "att-1".into(),
+            name: "Ada".into(),
+            shell: true,
+            lecture: Some("Serve".into()),
+            passed: 1,
+            tasks: 2,
+            solved: false,
+            seen_seconds_ago: 0,
+        }];
+        let (_view, cx, mut heard) = open(cx, state);
+        click(cx, "copy-code");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("orbit maple rocket stone fever ladder".into())
+        );
+        click(cx, "export-roster");
+        assert!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|csv| csv.contains("\"Ada\",\"Serve\",1,2,false"))
+        );
+        click(cx, "shell-0");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::Shell {
+                attendee: "att-1".into()
+            }))
+        );
+        click(cx, "stop-hosting");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::StopHosting))
+        );
+    }
+
+    #[gpui::test]
+    fn joining_takes_a_code_and_a_name(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::SignedOut;
+        let (view, cx, mut heard) = open(cx, state);
+        click(cx, "open-join");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.screen.clone()),
+            Screen::Join
+        );
+        // Nothing typed, nothing asked.
+        click(cx, "join");
+        assert!(heard.try_recv().is_err());
+        click(cx, "join-back");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.screen.clone()),
+            Screen::SignedOut
         );
     }
 
