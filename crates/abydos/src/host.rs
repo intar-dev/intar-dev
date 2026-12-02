@@ -791,8 +791,8 @@ impl AsyncRead for Conn {
 
 impl Conn {
     /// Whether an untrusted connection is past its deadline. Checked on
-    /// writes and flushes too: a client that pipelines requests and never
-    /// reads the answers stalls hyper in a flush, where reads stop.
+    /// every read, write, flush and shutdown: a client that pipelines
+    /// requests and never reads the answers stalls hyper in a write.
     fn expired(&mut self, cx: &mut Context<'_>) -> bool {
         !self.trusted.load(Ordering::Acquire) && self.deadline.as_mut().poll(cx).is_ready()
     }
@@ -818,6 +818,9 @@ impl AsyncWrite for Conn {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
         Pin::new(&mut self.tls).poll_shutdown(cx)
     }
 
@@ -969,7 +972,10 @@ mod tests {
             crate::tls::client_config(pin).expect("tls"),
         ));
         let name = rustls::pki_types::ServerName::try_from("workshop").expect("name");
-        let mut tls = connector.connect(name.clone(), tcp).await.expect("handshake");
+        let mut tls = connector
+            .connect(name.clone(), tcp)
+            .await
+            .expect("handshake");
         let mut byte = [0u8; 1];
         let closed = tokio::time::timeout(UNTRUSTED * 5, tls.read(&mut byte)).await;
         assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
