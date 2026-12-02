@@ -210,6 +210,7 @@ lanes: {
 			"crates/zpm/**",
 			"crates/dhd/**",
 			"crates/subspace/**",
+			"crates/abydos/**",
 			"crates/intar-contracts/**",
 			"crates/intar-kino-proto/**",
 		]
