@@ -117,6 +117,13 @@ impl Saver {
     pub fn changed(&self) {
         self.0.changed();
     }
+
+    /// Writes the roster now, as for a change that must outlast the app
+    /// quitting within the next write's two seconds.
+    pub async fn save_now(&self) {
+        self.0.changed();
+        self.0.flush().await;
+    }
 }
 
 struct Host {

@@ -232,7 +232,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                 }
                             },
                             WorkshopCall::Shell { attendee } => shell(hosting.as_ref(), attendee).await,
-                            WorkshopCall::Remove { attendee } => remove(hosting.as_ref(), &attendee),
+                            WorkshopCall::Remove { attendee } => remove(hosting.as_ref(), &attendee).await,
                             WorkshopCall::StopHosting => {
                                 stop_hosting(&mut hosting).await;
                                 Event::HostingStopped
@@ -384,7 +384,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                             Some(Command::History(call)) => history(&learning, call).await,
                                             // The host's own lab keeps starting while it serves.
                                             Some(Command::Workshop(WorkshopCall::Shell { attendee })) => shell(hosting.as_ref(), attendee).await,
-                                            Some(Command::Workshop(WorkshopCall::Remove { attendee })) => remove(hosting.as_ref(), &attendee),
+                                            Some(Command::Workshop(WorkshopCall::Remove { attendee })) => remove(hosting.as_ref(), &attendee).await,
                                             Some(Command::Workshop(WorkshopCall::StopHosting)) => {
                                                 stop_hosting(&mut hosting).await;
                                                 Event::HostingStopped
@@ -589,11 +589,11 @@ async fn shell(hosting: Option<&crate::workshop::Hosting>, attendee: String) -> 
 }
 
 /// Sends `attendee` away; the roster without them.
-fn remove(hosting: Option<&crate::workshop::Hosting>, attendee: &str) -> Event {
+async fn remove(hosting: Option<&crate::workshop::Hosting>, attendee: &str) -> Event {
     let Some(served) = hosting else {
         return Event::Failed("This app hosts no workshop.".to_owned());
     };
-    served.remove(attendee);
+    served.remove(attendee).await;
     Event::Roster(crate::workshop::roster(
         &served
             .workshop

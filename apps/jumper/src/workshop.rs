@@ -197,13 +197,14 @@ impl Hosting {
 
     /// Sends `attendee` away: their app is signed out of the workshop at its
     /// next call, and a restarted host does not take them back.
-    pub fn remove(&self, attendee: &str) {
+    pub async fn remove(&self, attendee: &str) {
         self.workshop
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(attendee);
         self.relays.forget(attendee);
-        self.saver.changed();
+        // Written at once: the app may quit before the next write.
+        self.saver.save_now().await;
     }
 }
 
