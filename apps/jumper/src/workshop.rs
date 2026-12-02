@@ -245,8 +245,20 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Starts serving `bundle` to the local network.
-pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
+pub async fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
     let dir = home().join(&bundle.course.course_id);
+    host_in(dir, cache().join("oci"), bundle).await
+}
+
+/// [`host`] with the workshop's files in `dir` and the blobs in `blobs`.
+/// The server gets its own runtime on its own thread: the engine's two
+/// workers would starve it, and a runtime cannot be started or dropped from
+/// inside another.
+async fn host_in(
+    dir: PathBuf,
+    blobs: PathBuf,
+    bundle: WorkshopBundleV1,
+) -> std::io::Result<Hosting> {
     let identity = identity(&dir)?;
     let code = identity.invite().code();
     let roster = dir.join("roster.json");
@@ -259,10 +271,6 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
         // A roster that cannot be read starts the room empty.
         let _ = workshop.restore(&saved);
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
     raise_file_limit();
     // The port the last hosting of this course had, so attendees whose host
     // restarted find it where they left it.
@@ -270,70 +278,99 @@ pub fn host(bundle: WorkshopBundleV1) -> std::io::Result<Hosting> {
     let last = std::fs::read_to_string(&remembered)
         .ok()
         .and_then(|port| port.trim().parse::<u16>().ok());
-    let (listener, discovery) = runtime.block_on(async {
-        // A server stopped a moment ago may still hold its ports.
-        let mut listener = None;
-        let mut discovery = None;
-        for _ in 0..10 {
-            if listener.is_none()
-                && let Some(port) = last
-            {
-                listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.ok();
-            }
-            if discovery.is_none() {
-                discovery = tokio::net::UdpSocket::bind(("0.0.0.0", abydos::discovery::PORT))
-                    .await
-                    .ok();
-            }
-            if (listener.is_some() || last.is_none()) && discovery.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let listener = match listener {
-            Some(listener) => listener,
-            None => tokio::net::TcpListener::bind(("0.0.0.0", 0)).await?,
-        };
-        // Another host on this computer answers already; attendees can
-        // still join with the address.
-        std::io::Result::Ok((listener, discovery))
-    })?;
-    let port = listener.local_addr()?.port();
-    let _ = std::fs::write(&remembered, port.to_string());
-    let running = runtime.block_on(async {
-        serve(
-            listener,
-            HostOptions {
-                identity,
-                workshop,
-                blobs: cache().join("oci"),
-                roster: Some(roster.clone()),
-            },
-        )
-    })?;
-    let address = SocketAddr::new(local_address().unwrap_or([127, 0, 0, 1].into()), port);
-    let (workshop, relays) = (running.workshop.clone(), running.relays.clone());
-    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let options = HostOptions {
+        identity,
+        workshop,
+        blobs,
+        roster: Some(roster.clone()),
+    };
+    let (started, served) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
         .name("jumper-workshop".into())
         .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    return;
+                }
+            };
             runtime.block_on(async move {
+                let (listener, discovery) = bind(last).await;
+                let running = listener.and_then(|listener| {
+                    let port = listener.local_addr()?.port();
+                    Ok((port, serve(listener, options)?))
+                });
+                let (port, running) = match running {
+                    Ok(running) => running,
+                    Err(error) => {
+                        let _ = started.send(Err(error));
+                        return;
+                    }
+                };
                 if let Some(discovery) = discovery {
                     tokio::spawn(abydos::discovery::answer(discovery, port));
                 }
-                let _ = stopped.await;
+                let shared = (port, running.workshop.clone(), running.relays.clone());
+                if started.send(Ok(shared)).is_ok() {
+                    let _ = stopped.await;
+                }
                 running.task.abort();
             });
         })?;
+    let (port, workshop, relays) = served
+        .await
+        .map_err(|_| std::io::Error::other("the workshop's server did not start"))??;
+    let _ = std::fs::write(&remembered, port.to_string());
     Ok(Hosting {
         code,
-        address,
+        address: SocketAddr::new(local_address().unwrap_or([127, 0, 0, 1].into()), port),
         workshop,
         relays,
         roster,
         key,
         stop: Some(stop),
     })
+}
+
+/// The server's listener, on port `last` when it is free again, and the
+/// discovery socket when no other host on this computer holds it (attendees
+/// can still join with the address).
+async fn bind(
+    last: Option<u16>,
+) -> (
+    std::io::Result<tokio::net::TcpListener>,
+    Option<tokio::net::UdpSocket>,
+) {
+    // A server stopped a moment ago may still hold its ports.
+    let mut listener = None;
+    let mut discovery = None;
+    for _ in 0..10 {
+        if listener.is_none()
+            && let Some(port) = last
+        {
+            listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.ok();
+        }
+        if discovery.is_none() {
+            discovery = tokio::net::UdpSocket::bind(("0.0.0.0", abydos::discovery::PORT))
+                .await
+                .ok();
+        }
+        if (listener.is_some() || last.is_none()) && discovery.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let listener = match listener {
+        Some(listener) => Ok(listener),
+        None => tokio::net::TcpListener::bind(("0.0.0.0", 0)).await,
+    };
+    (listener, discovery)
 }
 
 /// Raises this process's open-file limit as far as macOS lets it: a room's
@@ -544,6 +581,41 @@ pub async fn attend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Called from inside a runtime, as the engine calls it: the server's own
+    /// runtime starts on its own thread, and an attendee joins it.
+    #[tokio::test]
+    async fn a_host_serves_from_inside_the_engines_runtime() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().expect("dir");
+        let bundle: WorkshopBundleV1 = serde_json::from_value(serde_json::json!({
+            "protocol": 1, "organizationId": "org", "expiresAtUnixMs": 1,
+            "course": { "courseId": "course", "title": "Course", "bodyMarkdown": "", "lectures": [{
+                "lectureId": "intro", "title": "Intro", "bodyMarkdown": "Theory.", "lab": null
+            }]}
+        }))
+        .expect("bundle");
+        let hosting = host_in(dir.path().join("course"), dir.path().join("oci"), bundle)
+            .await
+            .expect("host");
+        let address = format!("127.0.0.1:{}", hosting.address.port());
+        let joined = join(&hosting.code, "Ada", Some(&address))
+            .await
+            .expect("join");
+        assert_eq!(joined.host, address);
+        assert_eq!(
+            roster(&hosting.workshop.lock().expect("roster"))
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Ada"]
+        );
+        // The port is remembered for the next hosting of this course.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("course").join("port")).expect("port"),
+            hosting.address.port().to_string()
+        );
+    }
 
     #[test]
     fn the_roster_reads_back_as_csv() {

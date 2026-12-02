@@ -122,6 +122,10 @@ describe("the workshop bundle", () => {
     expect((await bundle(admin)).status).toBe(200);
     const left = await env.DB.prepare("SELECT course_id FROM workshop_grants").all<{ course_id: string }>();
     expect(left.results.map((row) => row.course_id)).toEqual(["other-course"]);
+    // An expired grant of anyone's is cleared by the next preparation.
+    await env.DB.prepare("UPDATE workshop_grants SET expires_at = 1").run();
+    expect((await bundle(admin)).status).toBe(200);
+    expect(await env.DB.prepare("SELECT count(*) AS n FROM workshop_grants").first("n")).toBe(0);
   });
 
   it("refuses members, other organizations, public courses and a closed flag", async () => {

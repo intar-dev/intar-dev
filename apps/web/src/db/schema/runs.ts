@@ -312,5 +312,7 @@ export const workshopGrants = sqliteTable(
   },
   (table) => [
     index("workshop_grants_user_expiry_idx").on(table.userId, table.expiresAt),
+    // The registry sweep and the cleanup of expired grants read by expiry.
+    index("workshop_grants_expiry_idx").on(table.expiresAt),
   ],
 );

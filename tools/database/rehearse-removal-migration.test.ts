@@ -178,7 +178,7 @@ describe("removal migration D1 rehearsal", () => {
       ]);
       const before = await snapshotTables(client);
       const applied = await applyGeneratedMigrations(client);
-      expect(applied.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_fine_vulture"]);
+      expect(applied.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_careful_tomas"]);
       const after = await snapshotTables(client);
       const evidence = comparePreservedTables(before, after);
       expect(evidence.droppedTables).toEqual(["organization_entitlements", "scenario_revision_holds"]);

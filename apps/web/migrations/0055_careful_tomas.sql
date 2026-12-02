@@ -13,4 +13,5 @@ CREATE TABLE `workshop_grants` (
 	FOREIGN KEY (`organization_id`) REFERENCES `organization`(`id`) ON UPDATE no action ON DELETE cascade
 );
 --> statement-breakpoint
-CREATE INDEX `workshop_grants_user_expiry_idx` ON `workshop_grants` (`user_id`,`expires_at`);
+CREATE INDEX `workshop_grants_user_expiry_idx` ON `workshop_grants` (`user_id`,`expires_at`);--> statement-breakpoint
+CREATE INDEX `workshop_grants_expiry_idx` ON `workshop_grants` (`expires_at`);

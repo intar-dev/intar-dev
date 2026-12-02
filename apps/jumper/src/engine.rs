@@ -202,7 +202,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         Command::Workshop(call) => match call {
                             WorkshopCall::Host { organization_id, course_id } => match (&channel, &set_aside) {
                                 (None, _) => Event::SignedOut,
-                                (Some(_), Some(_)) => Event::Failed("Leave the workshop you attend before you host one.".to_owned()),
+                                (Some(_), Some(_)) => Event::PreparingFailed("Leave the workshop you attend before you host one.".to_owned()),
                                 (Some(intar), None) => {
                                     let preparing = |done, total| {
                                         let _ = outbox.send(Event::WorkshopPreparing { done, total });
@@ -214,7 +214,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                         Ok(bundle) => {
                                             let course = bundle.course.title.clone();
                                             hosting = None;
-                                            match crate::workshop::host(bundle) {
+                                            match crate::workshop::host(bundle).await {
                                                 Ok(served) => {
                                                     let event = Event::Hosting {
                                                         course,
@@ -224,10 +224,10 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                                     hosting = Some(served);
                                                     event
                                                 }
-                                                Err(error) => Event::Failed(format!("The workshop could not be served on this network: {error}")),
+                                                Err(error) => Event::PreparingFailed(format!("The workshop could not be served on this network: {error}")),
                                             }
                                         }
-                                        Err(reason) => Event::Failed(reason),
+                                        Err(reason) => Event::PreparingFailed(reason),
                                     }
                                 }
                             },

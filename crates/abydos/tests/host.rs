@@ -158,7 +158,14 @@ async fn an_attendee_joins_pulls_and_reports_through_its_own_channel() {
     // Without its token, nobody parks a connection.
     assert!(abydos::relay::dial(&http, &base, "nobody").await.is_err());
 
-    // A restarted host takes the attendee back through the refresh token.
+    // A restarted host takes the attendee back through the refresh token,
+    // once the roster has been written: within a few seconds of a change.
+    for _ in 0..100 {
+        if roster.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     running.task.abort();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("listen");
     let mut workshop = Workshop::new(bundle());

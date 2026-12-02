@@ -43,10 +43,16 @@ use crate::invite::{HostIdentity, same_secret};
 use crate::relay::Relays;
 use crate::workshop::{Refusal, Workshop};
 
-/// Joins the host takes per minute from one address, right or wrong: a
-/// stranger guessing codes keeps nobody else out, and one attendee cannot
-/// fill the room.
+/// Joins the host takes per minute from one address, right or wrong.
 const JOINS_PER_MINUTE: u32 = 20;
+/// Wrong codes the host takes per minute from everyone together. Past it,
+/// nobody joins until the minute is over: guessing the 26-bit secret from
+/// many addresses would otherwise take hours, not years. A stranger can hold
+/// the door shut this way, but only by guessing all the time.
+const WRONG_PER_MINUTE: u32 = 120;
+/// Attendees one address may have in the room at once; the host removes old
+/// ones to make room.
+const SEATS_PER_PEER: usize = 3;
 /// Connections open at once, from everyone and from one address. Each
 /// attendee holds a few: its pulls, its reports and the idle relay.
 const MAX_CONNECTIONS: usize = 1024;
@@ -55,7 +61,7 @@ const MAX_CONNECTIONS_PER_PEER: usize = 32;
 const MAX_BODY: usize = 512 * 1024;
 /// A TLS handshake that takes longer is dropped.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-/// The roster is written at most this often.
+/// How often a changed roster is written.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// What the host serves.
@@ -83,16 +89,87 @@ struct Host {
     secret: u32,
     blobs: PathBuf,
     roster: Option<PathBuf>,
-    saved: Mutex<Option<Instant>>,
-    joins: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    /// The roster changed since it was last written.
+    dirty: std::sync::atomic::AtomicBool,
+    doors: Mutex<Doors>,
     relays: Arc<Relays>,
+}
+
+/// Who may try to join.
+#[derive(Default)]
+struct Doors {
+    /// Each address's joins this minute: since when, and how many.
+    tries: HashMap<IpAddr, (Instant, u32)>,
+    /// Wrong codes from everyone this minute.
+    wrong: Option<(Instant, u32)>,
+    /// The attendees each address brought in.
+    seats: HashMap<IpAddr, Vec<String>>,
+}
+
+impl Doors {
+    /// Counts a join from `peer`; the refusal when it may not try now.
+    fn admit(&mut self, peer: IpAddr) -> Result<(), Refusal> {
+        let minute = Duration::from_secs(60);
+        self.tries.retain(|_, (since, _)| since.elapsed() <= minute);
+        if self
+            .wrong
+            .is_some_and(|(since, _)| since.elapsed() > minute)
+        {
+            self.wrong = None;
+        }
+        let busy = |message: &str| Refusal {
+            status: 429,
+            code: "too_many_joins",
+            message: message.into(),
+            run: None,
+        };
+        if self
+            .wrong
+            .is_some_and(|(_, wrong)| wrong >= WRONG_PER_MINUTE)
+        {
+            return Err(busy("too many wrong codes were tried here; wait a minute"));
+        }
+        let tried = self.tries.entry(peer).or_insert((Instant::now(), 0));
+        tried.1 += 1;
+        if tried.1 > JOINS_PER_MINUTE {
+            return Err(busy("too many joins from this computer; wait a minute"));
+        }
+        Ok(())
+    }
+
+    fn wrong_code(&mut self) {
+        self.wrong.get_or_insert((Instant::now(), 0)).1 += 1;
+    }
+
+    /// Whether `peer` may bring one more attendee, with `present` saying
+    /// which of those it brought are still in the room.
+    fn seat_free(&mut self, peer: IpAddr, present: impl Fn(&str) -> bool) -> bool {
+        let seats = self.seats.entry(peer).or_default();
+        seats.retain(|id| present(id));
+        seats.len() < SEATS_PER_PEER
+    }
 }
 
 /// Writes `workshop`'s roster to `path`, whole or not at all.
 pub fn write_roster(workshop: &Workshop, path: &std::path::Path) -> std::io::Result<()> {
-    let bytes = workshop.save().map_err(std::io::Error::other)?;
+    write_private(path, &workshop.save().map_err(std::io::Error::other)?)
+}
+
+/// Writes `bytes` to `path` whole, readable by this user only: a roster
+/// holds every attendee's refresh token.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     let part = path.with_extension("part");
-    std::fs::write(&part, bytes)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&part)?;
+    // A part file left by an older host keeps its mode through `open`.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    drop(file);
     std::fs::rename(&part, path)
 }
 
@@ -104,18 +181,27 @@ impl Host {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Writes the roster when it was last written a while ago, or `now`.
-    fn save(&self, now: bool) {
-        let Some(path) = &self.roster else { return };
-        let mut saved = self
-            .saved
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !now && saved.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
+    /// Marks the roster for the next write, at most [`SAVE_EVERY`] away.
+    fn changed(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Writes the roster if it changed: copied under the lock, written
+    /// outside it and off the server's workers.
+    async fn flush(&self) {
+        let Some(path) = self.roster.clone() else {
+            return;
+        };
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
-        if write_roster(&self.workshop(), path).is_ok() {
-            *saved = Some(Instant::now());
+        let Ok(bytes) = self.workshop().save() else {
+            return;
+        };
+        let written = tokio::task::spawn_blocking(move || write_private(&path, &bytes)).await;
+        if !matches!(written, Ok(Ok(()))) {
+            // Tried again at the next tick.
+            self.changed();
         }
     }
 
@@ -182,14 +268,24 @@ pub fn serve(listener: TcpListener, options: HostOptions) -> std::io::Result<Run
         secret: options.identity.secret,
         blobs: options.blobs,
         roster: options.roster,
-        saved: Mutex::new(None),
-        joins: Mutex::new(HashMap::new()),
+        dirty: std::sync::atomic::AtomicBool::new(false),
+        doors: Mutex::new(Doors::default()),
         relays: relays.clone(),
     });
-    let app = router(host);
+    let app = router(host.clone());
     let tls = TlsListener::start(listener, TlsAcceptor::from(Arc::new(config)), address);
     let task = tokio::spawn(async move {
-        let _ = axum::serve(tls, app.into_make_service_with_connect_info::<Peer>()).await;
+        let saving = async {
+            let mut tick = tokio::time::interval(SAVE_EVERY);
+            loop {
+                tick.tick().await;
+                host.flush().await;
+            }
+        };
+        tokio::select! {
+            _ = axum::serve(tls, app.into_make_service_with_connect_info::<Peer>()) => {}
+            () = saving => {}
+        }
     });
     Ok(Running {
         address,
@@ -273,22 +369,15 @@ async fn join(
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     Json(body): Json<Join>,
 ) -> Response {
-    let admitted = admit(
-        &mut host
-            .joins
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        peer,
-    );
-    if !admitted {
-        return refused(Refusal {
-            status: 429,
-            code: "too_many_joins",
-            message: "too many joins from this computer; wait a minute".into(),
-            run: None,
-        });
+    let mut doors = host
+        .doors
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err(refusal) = doors.admit(peer) {
+        return refused(refusal);
     }
     if !same_secret(body.secret, host.secret) {
+        doors.wrong_code();
         return refused(Refusal {
             status: 403,
             code: "wrong_code",
@@ -296,8 +385,24 @@ async fn join(
             run: None,
         });
     }
-    let joined = host.workshop().join(&body.name);
-    host.save(true);
+    let mut workshop = host.workshop();
+    if !doors.seat_free(peer, |id| {
+        workshop.attendees().any(|attendee| attendee.id == id)
+    }) {
+        return refused(Refusal {
+            status: 409,
+            code: "too_many_seats",
+            message: "this computer already has its places in the workshop; ask the host to remove old ones".into(),
+            run: None,
+        });
+    }
+    let joined = workshop.join(&body.name);
+    drop(workshop);
+    if let Ok((attendee, _)) = &joined {
+        doors.seats.entry(peer).or_default().push(attendee.clone());
+    }
+    drop(doors);
+    host.changed();
     answer(joined.map(|(attendee, issued)| {
         serde_json::json!({
             "attendee_id": attendee,
@@ -306,14 +411,6 @@ async fn join(
             "expires_in": issued.expires_in,
         })
     }))
-}
-
-/// Counts a join from `peer`; false once it tried too often this minute.
-fn admit(joins: &mut HashMap<IpAddr, (Instant, u32)>, peer: IpAddr) -> bool {
-    joins.retain(|_, (since, _)| since.elapsed() <= Duration::from_secs(60));
-    let tried = joins.entry(peer).or_insert((Instant::now(), 0));
-    tried.1 += 1;
-    tried.1 <= JOINS_PER_MINUTE
 }
 
 #[derive(Deserialize)]
@@ -365,7 +462,7 @@ async fn complete(
         Err(refusal) => return refused(refusal),
     };
     let done = host.workshop().lecture(&id, &lecture, true);
-    host.save(true);
+    host.changed();
     answer(done)
 }
 
@@ -379,7 +476,7 @@ async fn start(
         Err(refusal) => return refused(refusal),
     };
     let started = host.workshop().start(&id, &body.scenario_id);
-    host.save(true);
+    host.changed();
     match started {
         Ok((run, reused)) => (
             if reused {
@@ -431,7 +528,7 @@ async fn end(
         Err(refusal) => return refused(refusal),
     };
     let ended = host.workshop().end(&id, &run);
-    host.save(true);
+    host.changed();
     run_answer(ended)
 }
 
@@ -446,8 +543,7 @@ async fn report(
         Err(refusal) => return refused(refusal),
     };
     let reported = host.workshop().report(&id, &run, body.vms);
-    // A solve is saved at once; the reports between are saved now and then.
-    host.save(matches!(reported, Ok((_, true))));
+    host.changed();
     run_answer(reported.map(|(run, _)| run))
 }
 
@@ -473,7 +569,7 @@ async fn reveal_hint(
         Err(refusal) => return refused(refusal),
     };
     let revealed = host.workshop().reveal_hint(&id, &run, &body.hint_key);
-    host.save(true);
+    host.changed();
     learning_answer(revealed)
 }
 
@@ -487,7 +583,7 @@ async fn reveal_solution(
         Err(refusal) => return refused(refusal),
     };
     let revealed = host.workshop().reveal_solution(&id, &run);
-    host.save(true);
+    host.changed();
     learning_answer(revealed)
 }
 
@@ -683,13 +779,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_address_guessing_codes_keeps_no_one_else_out() {
-        let mut joins = HashMap::new();
+    fn the_doors_limit_each_address_and_wrong_codes_from_everyone() {
+        let mut doors = Doors::default();
         let (stranger, attendee) = (IpAddr::from([10, 0, 0, 9]), IpAddr::from([10, 0, 0, 7]));
         for _ in 0..JOINS_PER_MINUTE {
-            assert!(admit(&mut joins, stranger));
+            assert!(doors.admit(stranger).is_ok());
         }
-        assert!(!admit(&mut joins, stranger));
-        assert!(admit(&mut joins, attendee));
+        assert!(doors.admit(stranger).is_err());
+        assert!(doors.admit(attendee).is_ok());
+        // Wrong codes from many addresses together close the door for a minute.
+        for _ in 0..WRONG_PER_MINUTE {
+            doors.wrong_code();
+        }
+        assert!(doors.admit(IpAddr::from([10, 0, 1, 1])).is_err());
+        // One address brings at most a few attendees; a removed one frees a seat.
+        let mut doors = Doors::default();
+        for seat in 0..SEATS_PER_PEER {
+            assert!(doors.seat_free(attendee, |_| true));
+            doors
+                .seats
+                .entry(attendee)
+                .or_default()
+                .push(format!("a{seat}"));
+        }
+        assert!(!doors.seat_free(attendee, |_| true));
+        assert!(doors.seat_free(attendee, |id| id != "a0"));
+    }
+
+    #[test]
+    fn the_roster_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("roster.json");
+        std::fs::write(path.with_extension("part"), b"old").expect("part");
+        write_private(&path, b"{}").expect("write");
+        let mode = std::fs::metadata(&path)
+            .expect("roster")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

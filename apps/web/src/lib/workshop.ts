@@ -114,6 +114,9 @@ export async function workshopBundleRequest(
 
   const expiresAt = Date.now() + WORKSHOP_GRANT_MS;
   await workerEnv.DB.batch([
+    // Expired grants grant nothing; every preparation clears them, so the
+    // table holds at most a day's preparations.
+    workerEnv.DB.prepare("DELETE FROM workshop_grants WHERE expires_at <= ?1").bind(Date.now()),
     // Each preparation replaces the last one of this course, even with none:
     // another course of the organization keeps its own.
     workerEnv.DB.prepare("DELETE FROM workshop_grants WHERE user_id = ?1 AND organization_id = ?2 AND course_id = ?3")

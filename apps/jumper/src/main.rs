@@ -231,7 +231,9 @@ impl Jumper {
         self.joining = false;
         // The roster refreshes every second, which is long enough to see it.
         self.exported = false;
-        if matches!(event, Event::HostingStopped) {
+        // The shell belongs to the hosting: it goes with it, and with the
+        // sign-in, so the next account never sees it.
+        if matches!(event, Event::HostingStopped | Event::SignedOut) {
             self.shell = None;
         }
         let recap = matches!(event, Event::Recap(_));

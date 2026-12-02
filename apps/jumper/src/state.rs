@@ -145,6 +145,8 @@ pub enum Event {
     /// The new app is in place and starting: this one quits.
     Restart,
     Failed(String),
+    /// The host's preparation failed: it is no longer under way.
+    PreparingFailed(String),
     /// The host's preparation: `done` of `total` bytes of the image on its way.
     WorkshopPreparing {
         done: u64,
@@ -367,6 +369,7 @@ impl State {
                 | Event::UpdateFailed(_)
                 | Event::Restart
                 | Event::WorkshopPreparing { .. }
+                | Event::PreparingFailed(_)
                 | Event::Roster(_)
                 | Event::Shell { .. }
                 | Event::HostShells(_)
@@ -467,6 +470,10 @@ impl State {
             // The window quits; nothing of its state matters any more.
             Event::Restart => {}
             Event::WorkshopPreparing { done, total } => self.preparing = Some((done, total)),
+            Event::PreparingFailed(message) => {
+                self.preparing = None;
+                self.error = Some(message);
+            }
             Event::Hosting {
                 course,
                 code,
@@ -521,9 +528,9 @@ impl State {
                 self.machine = Some(status);
             }
             Event::Failed(message) => {
+                // A preparation still runs: other calls fail beside it, and
+                // its own failure is `PreparingFailed`.
                 self.error = Some(message);
-                // Only a preparation fails while one runs: the engine waits on it.
-                self.preparing = None;
                 self.screen = match std::mem::take(&mut self.screen) {
                     // A workshop's first load that fails keeps the attendee in it:
                     // signing in there would not be the app's own sign-in.
@@ -1131,7 +1138,12 @@ mod tests {
         );
         // Progress keeps no error away; a failed preparation ends it.
         state.apply(Event::WorkshopPreparing { done: 5, total: 10 });
-        state.apply(Event::Failed("refused".into()));
+        // Another call that fails meanwhile leaves the preparation running,
+        // so it cannot be started twice.
+        state.apply(Event::Failed("offline".into()));
+        assert_eq!(state.preparing, Some((5, 10)));
+        assert_eq!(state.host_course(), None);
+        state.apply(Event::PreparingFailed("refused".into()));
         assert_eq!(
             (state.preparing, state.error.as_deref()),
             (None, Some("refused"))
