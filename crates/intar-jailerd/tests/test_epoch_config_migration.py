@@ -51,11 +51,6 @@ class EpochConfigurationMigration(unittest.TestCase):
         install = (HERE.parent / "deploy/install.sh").read_text()
         self.assertIn('python3 "${archive_dir}/deploy/migrate-epoch-config.py" jailerd\n', install)
 
-    def test_the_builder_rollout_migrates_before_it_stops_the_builder(self):
-        rollout = (HERE.parents[2] / "workflows/workflow-builder-rollout.yaml").read_text()
-        migrate = rollout.index("deploy/migrate-epoch-config.py' builder\n")
-        self.assertLess(migrate, rollout.index("systemctl stop intar-builder", migrate - 2000))
-
     def test_install_sh_refuses_before_it_stops_anything(self):
         install = (HERE.parent / "deploy/install.sh").read_text()
         check = install.index('migrate-epoch-config.py" jailerd --print >/dev/null || \\\n  die')

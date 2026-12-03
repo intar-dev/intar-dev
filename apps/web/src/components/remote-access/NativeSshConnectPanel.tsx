@@ -425,6 +425,10 @@ export function NativeSshConnectPanel({
           session.native.authMode === "issued_key" && !downloaded
         }
       />
+      <p className="text-sm leading-6 text-muted-foreground">
+        Needs OpenSSH 9.9 or newer for its post-quantum key exchange; check with{" "}
+        <code>ssh -V</code>.
+      </p>
 
       {session.native.authMode === "issued_key" ? (
         <details className="border-t pt-4 text-sm">

@@ -101,6 +101,34 @@ async fn public_ssh_profile_key_route_happy_path() -> Result<()> {
     Ok(())
 }
 
+/// Stargate offers only the post-quantum hybrid key exchange; a client that
+/// knows nothing newer than curve25519 never reaches authentication.
+#[tokio::test]
+async fn public_ssh_refuses_classic_key_exchange() -> Result<()> {
+    let harness = Harness::start().await?;
+    let config = client::Config {
+        preferred: Preferred {
+            kex: Cow::Borrowed(&[kex::CURVE25519, kex::CURVE25519_PRE_RFC_8731]),
+            ..Preferred::DEFAULT
+        },
+        ..Default::default()
+    };
+    let refused = match russh::client::connect(
+        Arc::new(config),
+        harness.public_ssh_addr,
+        TestClient {
+            expected_server_key: harness.public_host_public.clone(),
+        },
+    )
+    .await
+    {
+        Err(_) => true,
+        Ok(mut session) => session.authenticate_none("probe").await.is_err(),
+    };
+    assert!(refused, "a curve25519-only client got past key exchange");
+    Ok(())
+}
+
 /// OpenSSH probes `none`, then offers each agent key in turn. Keys the route
 /// does not know must not lock out the one it does.
 #[tokio::test]

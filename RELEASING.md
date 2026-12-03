@@ -132,14 +132,6 @@ before the workflow attested them have no attestation. Then:
   hash in `/etc/intar-jailerd/config.toml` to its own release's; a rollback to
   a release that still pinned v53.0, whose installer leaves the config alone, also needs both
   lines set back by hand to that release's `deploy/config.example.toml`.
-
-  `swamp workflow run agent-rollout --input version=X.Y.Z --input
-  rollback_version=<running X.Y.Z>`, run from the repository root after
-  `swamp extension install`, runs these steps; `--input gate_open=false`
-  leaves the gate drained at the end. It stops for approval before
-  the drain and again before a rollback; after each
-  `swamp workflow approve agent-rollout <step>`,
-  `swamp workflow resume agent-rollout` continues the run.
 - **Builder:** on the builder host, write the config the new binary reads with
   `sudo python3 deploy/migrate-epoch-config.py builder --print > config.toml` from
   the unpacked archive (it drops the keys the release retired) and run the new
@@ -153,10 +145,7 @@ before the workflow attested them have no attestation. Then:
   `/usr/local/bin/intar-builder.pre-vX.Y.Z`, `install -m 0755` the new one,
   start the service, and check the journal for the handshake and the desired
   state with no warnings. The binary has no `--version`; tell releases apart by
-  their SHA-256. `swamp workflow run builder-rollout --input version=X.Y.Z`
-  runs these steps and stops for approval before the install and again before
-  a rollback; after each `swamp workflow approve builder-rollout <step>`,
-  `swamp workflow resume builder-rollout` continues the run.
+  their SHA-256.
 - **Stargate:** see "Rolling out" in `deploy/stargate/README.md`.
 - **Heliopolis:** see "Rolling out" in `deploy/heliopolis/README.md`.
 - **Kino:** hosts put the pinned Kino on each new VM's run disk, so a Kino

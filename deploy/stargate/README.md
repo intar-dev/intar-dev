@@ -4,7 +4,9 @@ Stargate is the gateway between learners and the machines of their runs. It
 runs on one host and serves three things:
 
 - SSH, at `ssh.intar.app`: a learner's own SSH client reaches a machine
-  through it.
+  through it. Stargate offers only the post-quantum hybrid key exchange
+  `mlkem768x25519-sha256`, so clients need OpenSSH 9.9 or newer; host and
+  learner keys stay ed25519.
 - The browser terminal, at `ws.intar.app`.
 - The web apps a scenario exposes, each on its own `intar.app` subdomain.
 
@@ -42,9 +44,3 @@ Roll a release out from the operator's machine. `intar-deploy-stargate`
    `https://wa-no-such-route.intar.app/` answers 401.
 5. If a check fails, `intar-deploy-stargate rollback BACKUP_ID` restores the
    backup.
-
-`swamp workflow run stargate-rollout --input version=X.Y.Z`, run from the
-repository root after `swamp extension install`, runs these steps as root and
-stops before `apply`. `swamp workflow approve stargate-rollout approve` only
-records the approval; `swamp workflow resume stargate-rollout` then runs the
-upload, `apply` and the checks.
