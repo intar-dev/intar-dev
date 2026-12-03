@@ -4,7 +4,9 @@ Stargate is the gateway between learners and the machines of their runs. It
 runs on one host and serves three things:
 
 - SSH, at `ssh.intar.app`: a learner's own SSH client reaches a machine
-  through it.
+  through it. Stargate offers only the post-quantum hybrid key exchange
+  `mlkem768x25519-sha256`, so clients need OpenSSH 9.9 or newer; host and
+  learner keys stay ed25519.
 - The browser terminal, at `ws.intar.app`.
 - The web apps a scenario exposes, each on its own `intar.app` subdomain.
 

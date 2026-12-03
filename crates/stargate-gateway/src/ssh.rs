@@ -598,7 +598,8 @@ fn server_config() -> russh::server::Config {
         ..Default::default()
     };
     config.preferred = Preferred {
-        kex: Cow::Borrowed(&[kex::MLKEM768X25519_SHA256, kex::CURVE25519]),
+        // Post-quantum hybrid only: clients need OpenSSH 9.9 or newer.
+        kex: Cow::Borrowed(&[kex::MLKEM768X25519_SHA256]),
         key: Cow::Borrowed(&[Algorithm::Ed25519]),
         // Host certificates stay off: clients pin the plain host key.
         host_key_certificates: Cow::Borrowed(&[]),
