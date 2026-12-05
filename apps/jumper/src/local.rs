@@ -97,24 +97,27 @@ impl Local {
 
     /// Starts the run's machine. The guest's `intar` command is answered by
     /// passing it on to intar over `channel`. What the machine boots from is
-    /// downloaded first when it is not here; `downloaded` hears how far that is.
+    /// downloaded first when it is not here; `told` hears how far that is, and
+    /// `Booting` once it is all here, so a later failure is the boot's.
     pub async fn start(
         &mut self,
         run: &LocalRunV1,
         channel: Arc<Subspace>,
-        downloaded: &dyn Fn(u64, u64),
+        told: &dyn Fn(MachineStatus),
     ) -> MachineStatus {
+        let downloaded = |done, total| told(MachineStatus::Downloading { done, total });
         self.stop().await;
         let cache = self.cache.clone();
         // ponytail: each image's download is told on its own, so a cluster's
         // progress starts over per image; sum them if learners mind.
         for machine in &run.machines {
             if let Err(reason) =
-                crate::pull::pull(&channel, &Cache::new(&cache), machine, false, downloaded).await
+                crate::pull::pull(&channel, &Cache::new(&cache), machine, false, &downloaded).await
             {
                 return MachineStatus::Failed(reason);
             }
         }
+        told(MachineStatus::Booting);
         // Talos nodes run without Kino; the one machine that has it is the
         // lab's own, a cluster's management machine.
         let (nodes, machines): (Vec<_>, Vec<_>) = run.machines.iter().partition(|machine| {
@@ -729,10 +732,12 @@ mod tests {
         // Whatever happens from here, the run is ended before the test judges it.
         let mut local = Local::new();
         let percent = std::cell::Cell::new(u64::MAX);
-        let downloaded = |done: u64, total: u64| {
-            let now = done * 100 / total.max(1);
-            if percent.replace(now) != now {
-                eprintln!("live: downloaded {now} % of {total} bytes");
+        let downloaded = |status: MachineStatus| {
+            if let MachineStatus::Downloading { done, total } = status {
+                let now = done * 100 / total.max(1);
+                if percent.replace(now) != now {
+                    eprintln!("live: downloaded {now} % of {total} bytes");
+                }
             }
         };
         let began = Instant::now();
