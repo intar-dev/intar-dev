@@ -71,6 +71,11 @@ struct Jumper {
     shell: Option<(String, Entity<TerminalView>)>,
     /// The sign-in link was copied; the button says so until the next event.
     copied: bool,
+    /// The host's address was copied; the button says so until the next event.
+    copied_address: bool,
+    /// The kept workshop whose Delete was pressed, asked whether they mean it:
+    /// without internet it cannot be prepared again.
+    forgetting: Option<String>,
     /// The left button went down on the title bar: a move now drags the window.
     moving: bool,
     _subscriptions: Vec<Subscription>,
@@ -180,6 +185,8 @@ impl Jumper {
             focus_terminal: false,
             shell: None,
             copied: false,
+            copied_address: false,
+            forgetting: None,
             moving: false,
             _subscriptions: subscriptions,
         }
@@ -236,6 +243,7 @@ impl Jumper {
             return;
         }
         self.copied = false;
+        self.copied_address = false;
         self.joining = false;
         // The roster refreshes every second, which is long enough to see it.
         self.exported = false;
@@ -859,7 +867,17 @@ impl Jumper {
                     None,
                 );
                 let stop = kit::button(p, "stop-hosting", Kind::QuietDanger, Size::Medium, Some("stop"), "Stop workshop", None);
+                let copy_address = kit::button(
+                    p,
+                    "copy-address",
+                    Kind::Outline,
+                    Size::Small,
+                    Some(if self.copied_address { "check" } else { "copy" }),
+                    if self.copied_address { "Copied" } else { "Copy" },
+                    None,
+                );
                 let code = hosting.code.clone();
+                let address = hosting.address.clone();
                 let roster = &self.state.roster;
                 let rows = roster.iter().enumerate().map(|(position, row)| {
                     let progress = if row.solved {
@@ -965,11 +983,20 @@ impl Jumper {
                             )
                             .child(kit::meta(
                                 p,
-                                format!(
-                                    "Attendees choose Join workshop in Intar and type these words. If the app does not find this computer, they add its address: {}",
-                                    hosting.address
-                                ),
-                            )),
+                                "Attendees choose Join workshop in Intar and type these words. If the app does not find this computer, they add its address too.",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(kit::label(p, "Address"))
+                                    .child(div().flex_1().font_family(MONO).child(hosting.address.clone()))
+                                    .child(Self::on_click(copy_address, cx, move |this, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+                                        this.copied_address = true;
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -1051,14 +1078,32 @@ impl Jumper {
                     },
                 );
                 let id = saved.id.clone();
+                let asked = self.forgetting.as_ref() == Some(&saved.id);
                 let forget = Self::on_click(
-                    action(("forget-saved", position), "Delete", p.muted),
+                    action(
+                        ("forget-saved", position),
+                        if asked { "Delete for good" } else { "Delete" },
+                        if asked { p.red } else { p.muted },
+                    ),
                     cx,
                     move |this, _| {
                         this.state.error = None;
-                        this.send(Command::Workshop(WorkshopCall::Forget { id: id.clone() }));
+                        if this.forgetting.take().as_ref() == Some(&id) {
+                            this.send(Command::Workshop(WorkshopCall::Forget { id: id.clone() }));
+                        } else {
+                            this.forgetting = Some(id.clone());
+                        }
                     },
                 );
+                let keep = asked.then(|| {
+                    Self::on_click(
+                        action(("keep-saved", position), "Keep", p.text),
+                        cx,
+                        |this, _| {
+                            this.forgetting = None;
+                        },
+                    )
+                });
                 div()
                     .flex()
                     .items_center()
@@ -1072,9 +1117,17 @@ impl Jumper {
                             .flex_1()
                             .min_w_0()
                             .child(kit::card_title(p, saved.title.clone()))
-                            .child(kit::meta(p, format!("{} lectures", saved.lectures))),
+                            .child(kit::meta(
+                                p,
+                                if asked {
+                                    "Preparing it again takes internet.".to_owned()
+                                } else {
+                                    format!("{} lectures", saved.lectures)
+                                },
+                            )),
                     )
                     .child(host)
+                    .children(keep)
                     .child(forget)
             })
             .collect();
@@ -2463,6 +2516,11 @@ mod tests {
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("orbit maple rocket stone fever ladder".into())
         );
+        click(cx, "copy-address");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("10.0.0.2:4000".into())
+        );
         click(cx, "export-roster");
         assert!(
             cx.read_from_clipboard()
@@ -2526,6 +2584,17 @@ mod tests {
             lectures: 2,
         }];
         let (view, cx, mut heard) = open(cx, state);
+        // Deleting asks first, and Keep takes it back.
+        click(cx, "forget-saved-0");
+        assert!(heard.try_recv().is_err());
+        click(cx, "keep-saved-0");
+        click(cx, "forget-saved-0");
+        assert!(heard.try_recv().is_err());
+        click(cx, "forget-saved-0");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Workshop(WorkshopCall::Forget { id: "w1".into() }))
+        );
         click(cx, "host-saved-0");
         assert_eq!(
             heard.try_recv().ok(),
@@ -2762,6 +2831,23 @@ mod tests {
             }))
         );
         assert!(!view.read_with(cx, |view, _| view.confirm_solution));
+    }
+
+    #[gpui::test]
+    fn a_solution_line_copies_on_its_own(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::Run(run(true));
+        let mut learning = learning();
+        learning.solution.revealed = true;
+        learning.solution.body_markdown =
+            Some("Run:\n\n```sh\nsudo -i\n\nsystemctl restart ssh\n```\n".into());
+        state.learning = Some(learning);
+        let (_view, cx, _heard) = open(cx, state);
+        click(cx, "copy-line: systemctl restart ssh");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("systemctl restart ssh".into())
+        );
     }
 
     fn summary(run_id: &str, scenario: &str, activity: &str, created_at: i64) -> LocalRunSummaryV1 {

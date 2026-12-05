@@ -376,8 +376,8 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                     if let Some((run, channel)) = boot {
                         let learning = channel.clone();
                         let _ = outbox.send(Event::Machine(MachineStatus::Starting));
-                        let downloaded = |done, total| {
-                            let _ = outbox.send(Event::Machine(MachineStatus::Downloading { done, total }));
+                        let downloaded = |status| {
+                            let _ = outbox.send(Event::Machine(status));
                         };
                         // A download can take minutes. Ending the run or signing out
                         // drops the start, and with it the download; anything else waits.

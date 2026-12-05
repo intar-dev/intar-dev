@@ -6,8 +6,9 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Div, FontStyle, FontWeight, HighlightStyle, InteractiveText, ParentElement, SharedString,
-    Styled, StyledText, UnderlineStyle, Window, div, px, relative, rgb,
+    App, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
+    InteractiveText, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    UnderlineStyle, Window, div, px, relative, rgb,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
@@ -245,12 +246,12 @@ fn block(p: &Palette, b: &Block, ids: &mut usize) -> Div {
         Block::Code(s) => div()
             .font_family(MONO)
             .text_size(px(13.))
-            .p_3()
+            .py_2()
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.subtle))
-            .child(s.clone()),
+            .children(s.lines().map(|line| code_line(p, line, ids))),
         Block::Quote(inner) => blocks(p, inner, ids)
             .pl_3()
             .border_l_2()
@@ -258,6 +259,38 @@ fn block(p: &Palette, b: &Block, ids: &mut usize) -> Div {
             .text_color(rgb(p.muted)),
         Block::Rule => div().h(px(1.)).bg(rgb(p.border)),
     }
+}
+
+/// One line of a code block; a click copies it, as a learner pastes one
+/// command at a time into the lab's terminal.
+fn code_line(p: &Palette, line: &str, ids: &mut usize) -> Div {
+    let row = div().flex().items_start().gap_2().px_3();
+    if line.trim().is_empty() {
+        return row.child(line.to_owned()).min_h(px(13. * 1.55));
+    }
+    *ids += 1;
+    let (copy, hover) = (line.to_owned(), p.selected);
+    let group = SharedString::from(format!("code-line-{ids}"));
+    let selector = format!("copy-line: {line}");
+    div().child(
+        row.id(("code-line", *ids))
+            .group(group.clone())
+            .debug_selector(move || selector.clone())
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(hover)))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+            })
+            .child(div().flex_1().min_w_0().child(line.to_owned()))
+            .child(
+                div()
+                    .flex_none()
+                    .pt(px(3.))
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .child(kit::icon("copy", 13., p.muted)),
+            ),
+    )
 }
 
 /// One wrapped run of text; web links open in the browser.
