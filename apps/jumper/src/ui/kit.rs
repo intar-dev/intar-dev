@@ -35,11 +35,16 @@ assets!(
     "icons/copy.svg",
     "icons/external.svg",
     "icons/grid.svg",
+    "icons/hard-drive.svg",
     "icons/lock.svg",
     "icons/monitor.svg",
     "icons/power.svg",
+    "icons/refresh.svg",
     "icons/search.svg",
+    "icons/settings.svg",
     "icons/stop.svg",
+    "icons/sun.svg",
+    "icons/user.svg",
 );
 
 impl AssetSource for Assets {
