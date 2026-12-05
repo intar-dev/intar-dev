@@ -423,7 +423,7 @@ impl Jumper {
                 .child(kit::label(p, format!("Version {version} is available")))
                 .child(install)
         });
-        match &self.state.screen {
+        let bar = match &self.state.screen {
             Screen::Run(run) => {
                 let (title, course) = self.run_titles(run);
                 let (word, color) = match (&self.state.machine, run.active) {
@@ -577,7 +577,24 @@ impl Jumper {
             }
             // Signed out too: an app too old to sign in can still update.
             _ => bar.child(wordmark).child(fill).children(update),
-        }
+        };
+        // Settings, at the bar's end on every screen, as ⌘, opens it.
+        let open = div()
+            .id("open-settings")
+            .debug_selector(|| "open-settings".to_owned())
+            .size(px(30.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_lg()
+            .cursor_pointer()
+            .hover({
+                let hover = p.border;
+                move |style| style.bg(rgb(hover))
+            })
+            .child(kit::icon("settings", 16., p.muted));
+        bar.child(open.on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)))
     }
 
     /// The screens before the catalog: one column in the middle of the window.
@@ -2219,7 +2236,6 @@ gpui::actions!(
         ShowAll,
         Minimize,
         Zoom,
-        ToggleFullScreen,
         CloseWindow,
     ]
 );
@@ -2276,7 +2292,6 @@ fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Minimize, cx| front_window(cx, |window| window.minimize_window()));
     cx.on_action(|_: &Zoom, cx| front_window(cx, |window| window.zoom_window()));
-    cx.on_action(|_: &ToggleFullScreen, cx| front_window(cx, |window| window.toggle_fullscreen()));
     // Closing the main window quits, as its red button does; Settings just closes.
     cx.on_action(|_: &CloseWindow, cx| front_window(cx, |window| window.remove_window()));
     cx.bind_keys([
@@ -2285,7 +2300,6 @@ fn app_menu(cx: &mut App) {
         gpui::KeyBinding::new("cmd-h", Hide, None),
         gpui::KeyBinding::new("alt-cmd-h", HideOthers, None),
         gpui::KeyBinding::new("cmd-m", Minimize, None),
-        gpui::KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         gpui::KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
     cx.set_menus([
@@ -2310,7 +2324,8 @@ fn app_menu(cx: &mut App) {
             MenuItem::os_action("Paste", text_input::Paste, OsAction::Paste),
             MenuItem::os_action("Select All", text_input::SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("View").items([MenuItem::action("Enter Full Screen", ToggleFullScreen)]),
+        // macOS puts its own Enter Full Screen (⌃⌘F) in the View menu.
+        Menu::new("View").items([]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
@@ -2972,6 +2987,27 @@ mod tests {
         assert_eq!(settings.windows().len(), 2);
         click(settings, "settings-sign-out");
         assert_eq!(heard.try_recv().ok(), Some(Command::SignOut));
+    }
+
+    #[gpui::test]
+    fn the_top_bar_opens_settings(cx: &mut TestAppContext) {
+        cx.update(app_menu);
+        let mut state = State::default();
+        state.screen = Screen::SignedOut;
+        let (view, cx, _heard) = open(cx, state);
+        cx.update(|_, cx| cx.set_global(MainWindow(view.downgrade(), cx.windows()[0].window_id())));
+        click(cx, "open-settings");
+        assert_eq!(cx.windows().len(), 2);
+    }
+
+    #[gpui::test]
+    fn an_attendee_is_not_offered_a_sign_out_that_would_only_leave(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::Catalog;
+        state.signed_in = true;
+        state.attending = Some("10.0.0.2:4000".into());
+        let (_view, settings, _heard) = settings_at(cx, state, SettingsSection::Account);
+        assert!(settings.debug_bounds("settings-sign-out").is_none());
     }
 
     #[gpui::test]

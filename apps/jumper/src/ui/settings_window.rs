@@ -313,6 +313,21 @@ impl SettingsWindow {
     }
 
     fn account(&self, p: &Palette, state: &State, host: String, cx: &Context<Self>) -> Div {
+        // The app's own sign-in waits while it attends: signing out there
+        // would only leave the workshop.
+        if let Some(workshop) = &state.attending {
+            return Self::group(
+                p,
+                "Account",
+                [Self::row(
+                    p,
+                    true,
+                    &format!("In a workshop at {workshop}"),
+                    Some("Leave the workshop to use your own account again.".to_owned()),
+                    div(),
+                )],
+            );
+        }
         if state.signed_in {
             let sign_out = kit::button(
                 p,

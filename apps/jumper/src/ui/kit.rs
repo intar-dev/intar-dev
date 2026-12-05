@@ -41,6 +41,7 @@ assets!(
     "icons/power.svg",
     "icons/refresh.svg",
     "icons/search.svg",
+    "icons/settings.svg",
     "icons/stop.svg",
     "icons/sun.svg",
     "icons/user.svg",

@@ -294,11 +294,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                         }
                         // A check that fails offers nothing; the next launch asks again.
                         Command::CheckUpdate => {
-                            offer = subspace::app_release(&http, &base)
-                                .await
-                                .ok()
-                                .flatten()
-                                .and_then(|release| Offer::of(release, env!("CARGO_PKG_VERSION")));
+                            offer = check_update(&http, &base).await;
                             Event::Update(offer.as_ref().map(|offer| offer.version.clone()))
                         }
                         Command::InstallUpdate => match offer.take() {
@@ -409,6 +405,11 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                             Some(Command::History(call)) => history(&learning, call).await,
                                             // Measuring does not wait for the download; deleting does.
                                             Some(Command::Storage(StorageCall::Measure)) => storage(None).await,
+                                            // Settings waits for the answer; a download would keep it waiting.
+                                            Some(Command::CheckUpdate) => {
+                                                offer = check_update(&http, &base).await;
+                                                Event::Update(offer.as_ref().map(|offer| offer.version.clone()))
+                                            }
                                             // The host's own lab keeps starting while it serves.
                                             Some(Command::Workshop(WorkshopCall::Shell { attendee })) => shell(hosting.as_ref(), attendee).await,
                                             Some(Command::Workshop(WorkshopCall::Remove { attendee })) => remove(hosting.as_ref(), &attendee).await,
@@ -678,4 +679,14 @@ async fn delete(remove: fn(&std::path::Path) -> std::io::Result<()>) -> Option<&
         Ok(Ok(())) => None,
         _ => Some("Some files could not be deleted. Quit Intar and try again."),
     }
+}
+
+/// The newer app intar offers, if any; a check that fails offers nothing,
+/// and the next one asks again.
+async fn check_update(http: &reqwest::Client, base: &Url) -> Option<Offer> {
+    subspace::app_release(http, base)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|release| Offer::of(release, env!("CARGO_PKG_VERSION")))
 }
