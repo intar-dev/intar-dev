@@ -8,9 +8,8 @@
 //! (Paper and Graphite with the oxide accent), light and dark. Every view reads colours through [`palette`], so switching the
 //! [`Theme`] global and refreshing the windows restyles the whole app. The
 //! contrast tests hold both palettes to WCAG AA.
-//
-// ponytail: the theme follows the system; a saved preference and an override
-// (eloquawk has both) come with the settings screen.
+//! The learner's choice in Settings (`crate::settings::Appearance`) wins over
+//! the system's.
 
 use gpui::{App, Global, SharedString, Window, WindowAppearance};
 
@@ -153,10 +152,18 @@ pub fn resolve(appearance: WindowAppearance) -> &'static Palette {
     }
 }
 
-/// Follows `window`'s appearance: sets the global and redraws every window
-/// when the palette changed.
+/// The chosen appearance, or `window`'s when the choice is the system's: sets
+/// the global and redraws every window when the palette changed.
 pub fn apply(window: &Window, cx: &mut App) {
-    let next = resolve(window.appearance());
+    use crate::settings::{Appearance, Settings};
+    let chosen = cx
+        .try_global::<Settings>()
+        .map_or(Appearance::System, |settings| settings.appearance);
+    let next = match chosen {
+        Appearance::Light => &LIGHT,
+        Appearance::Dark => &DARK,
+        Appearance::System => resolve(window.appearance()),
+    };
     if !std::ptr::eq(palette(cx), next) || !cx.has_global::<Theme>() {
         cx.set_global(Theme(next));
         cx.refresh_windows();

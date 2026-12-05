@@ -42,6 +42,17 @@ pub enum Command {
     History(History),
     /// Hosting or joining a workshop on the local network.
     Workshop(WorkshopCall),
+    /// What the app keeps on disk, as Settings shows it.
+    Storage(StorageCall),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StorageCall {
+    Measure,
+    /// The unpacked lab images; refused while a machine runs.
+    DeleteLabs,
+    /// Every prepared workshop and the images it serves; refused while hosting.
+    DeleteWorkshops,
 }
 
 /// Workshop mode (#584).
@@ -189,6 +200,11 @@ pub enum Event {
     },
     /// How many of the host's shells are open in this attendee's lab.
     HostShells(usize),
+    /// What the app keeps on disk, and why a delete was refused.
+    Storage {
+        usage: crate::storage::Usage,
+        refused: Option<String>,
+    },
 }
 
 /// The run's machine on this computer, from its start to what its lab reports.
@@ -308,6 +324,16 @@ pub struct State {
     pub attending: Option<String>,
     /// The host's shells open in this app's lab.
     pub host_shells: usize,
+    /// The app's own sign-in is in use.
+    pub signed_in: bool,
+    /// An update check is under way.
+    pub checking_update: bool,
+    /// An update check answered since launch.
+    pub update_checked: bool,
+    /// What the app keeps on disk, once measured.
+    pub storage: Option<crate::storage::Usage>,
+    /// Why the last delete in Settings was refused.
+    pub storage_refused: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,6 +401,12 @@ pub fn group_runs(runs: &[LocalRunSummaryV1]) -> RunGroups<'_> {
 }
 
 impl State {
+    /// Asks intar for a newer app; Settings says it is asking.
+    pub fn check_update(&mut self) -> Command {
+        self.checking_update = true;
+        Command::CheckUpdate
+    }
+
     /// Applies an event; the command to send next, if any.
     pub fn apply(&mut self, event: Event) -> Option<Command> {
         if !matches!(
@@ -391,6 +423,7 @@ impl State {
                 | Event::Roster(_)
                 | Event::Shell { .. }
                 | Event::HostShells(_)
+                | Event::Storage { .. }
         ) && self.screen != Screen::Loading
         {
             // What is said while the catalog loads, as why a workshop was
@@ -400,10 +433,12 @@ impl State {
         match event {
             Event::SignInStarted(url) => self.screen = Screen::SigningIn(url),
             Event::SignedIn => {
+                self.signed_in = true;
                 self.screen = Screen::Loading;
                 return Some(Command::LoadCatalog);
             }
             Event::SignedOut => {
+                self.signed_in = false;
                 self.machine = None;
                 self.stage = 0;
                 self.catalog.clear();
@@ -479,6 +514,12 @@ impl State {
             Event::Update(version) => {
                 self.update = version;
                 self.updating = false;
+                self.checking_update = false;
+                self.update_checked = true;
+            }
+            Event::Storage { usage, refused } => {
+                self.storage = Some(usage);
+                self.storage_refused = refused;
             }
             // The screen stays where it is: an update is beside the point of it.
             Event::UpdateFailed(message) => {

@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::local::Local;
 use crate::secrets::Keychain;
-use crate::state::{Command, Event, History, Learn, MachineStatus, WorkshopCall};
+use crate::state::{Command, Event, History, Learn, MachineStatus, StorageCall, WorkshopCall};
 use crate::terminal::{self, Size};
 use crate::update::{self, Offer};
 
@@ -277,6 +277,21 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                 Event::LeftWorkshop(None)
                             }
                         },
+                        Command::Storage(call) => {
+                            // Labs boot from their images in place, and a host serves its own.
+                            let refused = match call {
+                                StorageCall::Measure => None,
+                                StorageCall::DeleteLabs if local.running() => Some("End the run before you delete downloaded labs."),
+                                StorageCall::DeleteWorkshops if hosting.is_some() => Some("Stop hosting before you delete prepared workshops."),
+                                StorageCall::DeleteLabs => delete(crate::storage::delete_labs).await,
+                                StorageCall::DeleteWorkshops => {
+                                    let failed = delete(crate::storage::delete_workshops).await;
+                                    let _ = outbox.send(Event::Saved(crate::workshop::saved()));
+                                    failed
+                                }
+                            };
+                            storage(refused).await
+                        }
                         // A check that fails offers nothing; the next launch asks again.
                         Command::CheckUpdate => {
                             offer = subspace::app_release(&http, &base)
@@ -392,6 +407,8 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                         let answer = match command {
                                             Some(Command::Learn(call)) => learn(&learning, call).await,
                                             Some(Command::History(call)) => history(&learning, call).await,
+                                            // Measuring does not wait for the download; deleting does.
+                                            Some(Command::Storage(StorageCall::Measure)) => storage(None).await,
                                             // The host's own lab keeps starting while it serves.
                                             Some(Command::Workshop(WorkshopCall::Shell { attendee })) => shell(hosting.as_ref(), attendee).await,
                                             Some(Command::Workshop(WorkshopCall::Remove { attendee })) => remove(hosting.as_ref(), &attendee).await,
@@ -412,6 +429,7 @@ pub fn start(base: Url) -> std::io::Result<Engine> {
                                                                     | WorkshopCall::Forget { .. }
                                                             )
                                                             | Command::ReadRun { .. }
+                                                            | Command::Storage(_)
                                                             | Command::Restore
                                                             | Command::CheckUpdate
                                                             | Command::InstallUpdate
@@ -639,5 +657,25 @@ struct Dialer(tokio::task::JoinHandle<()>);
 impl Drop for Dialer {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// What the app keeps on disk, measured off the engine's thread.
+async fn storage(refused: Option<&str>) -> Event {
+    let usage = tokio::task::spawn_blocking(|| crate::storage::measure(&crate::storage::data()))
+        .await
+        .unwrap_or_default();
+    Event::Storage {
+        usage,
+        refused: refused.map(str::to_owned),
+    }
+}
+
+/// Runs a delete of the app's files off the engine's thread; why it failed.
+async fn delete(remove: fn(&std::path::Path) -> std::io::Result<()>) -> Option<&'static str> {
+    let removed = tokio::task::spawn_blocking(move || remove(&crate::storage::data())).await;
+    match removed {
+        Ok(Ok(())) => None,
+        _ => Some("Some files could not be deleted. Quit Intar and try again."),
     }
 }

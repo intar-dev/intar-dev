@@ -6,7 +6,9 @@ mod local;
 mod pull;
 mod qemu;
 mod secrets;
+mod settings;
 mod state;
+mod storage;
 mod terminal;
 mod ui;
 mod update;
@@ -29,6 +31,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use ui::kit::{self, Kind, Size};
 use ui::markdown::markdown;
 use ui::replay::ReplayView;
+use ui::settings_window::Section as SettingsSection;
 use ui::terminal_view::TerminalView;
 use ui::text_input::TextInput;
 use ui::theme::{self, MONO, Palette, palette, term};
@@ -685,9 +688,16 @@ impl Jumper {
                                     .child(div().font_weight(FontWeight::MEDIUM).child("In a workshop?"))
                                     .child(kit::meta(p, "Join with the six words your host shows. No account needed.")),
                             )
-                            .child(Self::on_click(join, cx, |this, _| {
+                            .child(Self::on_click(join, cx, |this, cx| {
                                 this.state.error = None;
                                 this.state.screen = Screen::Join;
+                                // The name from Settings, unless one is typed already.
+                                let name = cx.try_global::<settings::Settings>().and_then(|settings| settings.name.clone());
+                                if let Some(name) = name
+                                    && this.invite[1].read(cx).text().is_empty()
+                                {
+                                    this.invite[1].update(cx, |input, cx| input.set_text(name, cx));
+                                }
                             })),
                     )
                     // A workshop prepared before is hosted without a sign-in.
@@ -2197,41 +2207,115 @@ impl Render for Jumper {
     }
 }
 
-gpui::actions!(jumper, [Quit, Hide, Minimize, Zoom]);
+gpui::actions!(
+    jumper,
+    [
+        About,
+        CheckForUpdates,
+        OpenSettings,
+        Quit,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        ToggleFullScreen,
+        CloseWindow,
+    ]
+);
 
-/// The menu bar: the app's version, Hide and Quit, and the window's Minimize and Zoom.
+/// The main window's view: Settings reads it, and its window closing quits.
+struct MainWindow(gpui::WeakEntity<Jumper>, gpui::WindowId);
+
+impl gpui::Global for MainWindow {}
+
+/// Opens Settings at `section` (where it was, when `None`); `then` runs on
+/// the main view, as a check for updates does.
+fn settings(cx: &mut App, section: Option<SettingsSection>, then: impl FnOnce(&mut Jumper)) {
+    let Some(main) = cx
+        .try_global::<MainWindow>()
+        .and_then(|main| main.0.upgrade())
+    else {
+        return;
+    };
+    main.update(cx, |jumper, cx| {
+        then(jumper);
+        cx.notify();
+    });
+    ui::settings_window::open(&main, section, cx);
+}
+
+/// Runs `act` on the window in front, once the menu's action is through
+/// with it: during the action that window cannot be reached.
+fn front_window(cx: &mut App, act: impl FnOnce(&mut Window) + 'static) {
+    if let Some(window) = cx.active_window() {
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| act(window));
+        });
+    }
+}
+
+/// The menu bar, as a macOS app has it: the app's menu with About, Settings
+/// and the system's items, Edit for the text fields, View, and Window.
 fn app_menu(cx: &mut App) {
+    use gpui::{Menu, MenuItem, OsAction, SystemMenuType};
+    use ui::text_input;
+    cx.on_action(|_: &About, cx| settings(cx, Some(SettingsSection::Updates), |_| {}));
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        settings(cx, Some(SettingsSection::Updates), |jumper| {
+            if !jumper.state.updating {
+                let check = jumper.state.check_update();
+                jumper.send(check);
+            }
+        });
+    });
+    cx.on_action(|_: &OpenSettings, cx| settings(cx, None, |_| {}));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
-    cx.on_action(|_: &Minimize, cx| {
-        if let Some(window) = cx.active_window() {
-            let _ = window.update(cx, |_, window, _| window.minimize_window());
-        }
-    });
-    cx.on_action(|_: &Zoom, cx| {
-        if let Some(window) = cx.active_window() {
-            let _ = window.update(cx, |_, window, _| window.zoom_window());
-        }
-    });
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &Minimize, cx| front_window(cx, |window| window.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| front_window(cx, |window| window.zoom_window()));
+    cx.on_action(|_: &ToggleFullScreen, cx| front_window(cx, |window| window.toggle_fullscreen()));
+    // Closing the main window quits, as its red button does; Settings just closes.
+    cx.on_action(|_: &CloseWindow, cx| front_window(cx, |window| window.remove_window()));
     cx.bind_keys([
+        gpui::KeyBinding::new("cmd-,", OpenSettings, None),
         gpui::KeyBinding::new("cmd-q", Quit, None),
         gpui::KeyBinding::new("cmd-h", Hide, None),
+        gpui::KeyBinding::new("alt-cmd-h", HideOthers, None),
         gpui::KeyBinding::new("cmd-m", Minimize, None),
+        gpui::KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        gpui::KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
     cx.set_menus([
-        gpui::Menu::new("Intar").items([
-            gpui::MenuItem::action(concat!("Intar ", env!("CARGO_PKG_VERSION")), gpui::NoAction)
-                .disabled(true),
-            gpui::MenuItem::separator(),
-            gpui::MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
-            gpui::MenuItem::separator(),
-            gpui::MenuItem::action("Hide Intar", Hide),
-            gpui::MenuItem::separator(),
-            gpui::MenuItem::action("Quit Intar", Quit),
+        Menu::new("Intar").items([
+            MenuItem::action("About Intar", About),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Intar", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Intar", Quit),
         ]),
-        gpui::Menu::new("Window").items([
-            gpui::MenuItem::action("Minimize", Minimize),
-            gpui::MenuItem::action("Zoom", Zoom),
+        // The text fields' own actions: macOS enables them while one has the keyboard.
+        Menu::new("Edit").items([
+            MenuItem::os_action("Cut", text_input::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", text_input::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", text_input::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", text_input::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([MenuItem::action("Enter Full Screen", ToggleFullScreen)]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
         ]),
     ]);
 }
@@ -2308,9 +2392,19 @@ fn main() {
         .with_assets(kit::Assets)
         .run(move |cx: &mut App| {
             ui::text_input::bind_keys(cx);
+            cx.set_global(settings::load());
             app_menu(cx);
-            // One window: closing it quits the app, as its red button promises.
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            // Closing the main window quits the app, as its red button promises;
+            // closing Settings does not.
+            cx.on_window_closed(|cx, closed| {
+                if cx
+                    .try_global::<MainWindow>()
+                    .is_none_or(|main| main.1 == closed)
+                {
+                    cx.quit();
+                }
+            })
+            .detach();
             theme::init_ui_font(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(760.)), cx);
             let options = WindowOptions {
@@ -2343,7 +2437,12 @@ fn main() {
                 view
             });
             match opened {
-                Ok(_) => cx.activate(true),
+                Ok(window) => {
+                    if let Ok(view) = window.entity(cx) {
+                        cx.set_global(MainWindow(view.downgrade(), window.window_id()));
+                    }
+                    cx.activate(true);
+                }
                 Err(error) => {
                     eprintln!("jumper: could not open a window: {error}");
                     cx.quit();
@@ -2384,6 +2483,34 @@ mod tests {
         // What the window asks at launch.
         while heard.try_recv().is_ok() {}
         (view, cx, heard)
+    }
+
+    /// The Settings window at `section`, beside a main window with `state`.
+    fn settings_at(
+        cx: &mut TestAppContext,
+        state: State,
+        section: SettingsSection,
+    ) -> (
+        Entity<Jumper>,
+        &'static mut VisualTestContext,
+        UnboundedReceiver<Command>,
+    ) {
+        let (view, main, heard) = open(cx, state);
+        main.update(|_, cx| ui::settings_window::open(&view, Some(section), cx));
+        main.run_until_parked();
+        let windows = main.windows();
+        let shown = windows
+            .iter()
+            .find(|window| {
+                window
+                    .downcast::<ui::settings_window::SettingsWindow>()
+                    .is_some()
+            })
+            .copied()
+            .unwrap_or_else(|| panic!("no Settings window"));
+        let settings = VisualTestContext::from_window(shown, main).into_mut();
+        settings.run_until_parked();
+        (view, settings, heard)
     }
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -2831,6 +2958,98 @@ mod tests {
             }))
         );
         assert!(!view.read_with(cx, |view, _| view.confirm_solution));
+    }
+
+    #[gpui::test]
+    fn settings_opens_once_and_signs_out(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::Catalog;
+        state.signed_in = true;
+        let (view, settings, mut heard) = settings_at(cx, state, SettingsSection::Account);
+        // A second ⌘, brings the same window forward.
+        settings.update(|_, cx| ui::settings_window::open(&view, None, cx));
+        settings.run_until_parked();
+        assert_eq!(settings.windows().len(), 2);
+        click(settings, "settings-sign-out");
+        assert_eq!(heard.try_recv().ok(), Some(Command::SignOut));
+    }
+
+    #[gpui::test]
+    fn close_window_closes_settings_and_not_the_app(cx: &mut TestAppContext) {
+        cx.update(app_menu);
+        let (_view, settings, _heard) = settings_at(cx, State::default(), SettingsSection::Account);
+        settings.dispatch_action(CloseWindow);
+        settings.run_until_parked();
+        assert_eq!(settings.windows().len(), 1, "only the main window is left");
+    }
+
+    #[gpui::test]
+    fn settings_switches_the_appearance_and_keeps_it(cx: &mut TestAppContext) {
+        let (_view, settings, _heard) =
+            settings_at(cx, State::default(), SettingsSection::Appearance);
+        click(settings, "appearance-dark");
+        settings.update(|_, cx| {
+            assert!(std::ptr::eq(palette(cx), &theme::DARK));
+            assert_eq!(
+                cx.global::<settings::Settings>().appearance,
+                settings::Appearance::Dark
+            );
+        });
+        assert_eq!(settings::load().appearance, settings::Appearance::Dark);
+        click(settings, "appearance-light");
+        settings.update(|_, cx| assert!(std::ptr::eq(palette(cx), &theme::LIGHT)));
+    }
+
+    #[gpui::test]
+    fn settings_checks_for_and_installs_updates(cx: &mut TestAppContext) {
+        let (view, settings, mut heard) =
+            settings_at(cx, State::default(), SettingsSection::Updates);
+        click(settings, "settings-check");
+        assert_eq!(heard.try_recv().ok(), Some(Command::CheckUpdate));
+        assert!(view.read_with(settings, |view, _| view.state.checking_update));
+        view.update(settings, |view, cx| {
+            view.apply(Event::Update(Some("9.9.9".into())), cx);
+        });
+        settings.run_until_parked();
+        click(settings, "settings-install");
+        assert_eq!(heard.try_recv().ok(), Some(Command::InstallUpdate));
+    }
+
+    #[gpui::test]
+    fn settings_measures_and_asks_before_deleting(cx: &mut TestAppContext) {
+        let (_view, settings, mut heard) =
+            settings_at(cx, State::default(), SettingsSection::Storage);
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Storage(state::StorageCall::Measure))
+        );
+        click(settings, "delete-labs");
+        assert!(heard.try_recv().is_err(), "asks first");
+        click(settings, "storage-keep");
+        click(settings, "delete-labs");
+        click(settings, "delete-labs");
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Storage(state::StorageCall::DeleteLabs))
+        );
+    }
+
+    #[gpui::test]
+    fn the_name_from_settings_starts_the_join_screen(cx: &mut TestAppContext) {
+        let mut state = State::default();
+        state.screen = Screen::SignedOut;
+        let (view, cx, _heard) = open(cx, state);
+        cx.update(|_, cx| {
+            cx.set_global(settings::Settings {
+                name: Some("Ada".into()),
+                ..Default::default()
+            });
+        });
+        click(cx, "open-join");
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.invite[1].read(cx).text().to_owned()),
+            "Ada"
+        );
     }
 
     #[gpui::test]
