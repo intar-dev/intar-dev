@@ -64,17 +64,32 @@ EOF_INIT
   mke2fs -q -F -t ext4 -d /work/root /work/root.img
 
   if [ -w /dev/kvm ]; then accel=kvm cpu=host; else accel=tcg cpu=max; fi
+  # EXPERIMENT (throwaway): boot many times per QEMU setup and count hangs.
   started="${SECONDS}"
-  # panic=-1 with -no-reboot ends QEMU at once when the kernel panics; the
-  # timeout is for an emulated boot that hangs.
-  timeout 600 "${qemu}" \
-    -M "${machine}" -accel "${accel}" -cpu "${cpu}" -smp 2 -m 1024 \
-    -nodefaults -display none -no-reboot \
-    -kernel /work/kernel/vmlinuz -initrd /work/kernel/initrd.img \
-    -append "root=/dev/vda rw console=${console} panic=-1" \
-    -drive if=none,id=root,file=/work/root.img,format=raw \
-    -device virtio-blk-pci,drive=root \
-    -serial file:/work/serial.log || status=$?
+  run_boot() { # run_boot <smp> <extra -M opts> <extra append>
+    rm -f /work/serial.log
+    local st=0
+    timeout 30 "${qemu}" \
+      -M "${machine}$2" -accel "${accel}" -cpu "${cpu}" -smp "$1" -m 1024 \
+      -nodefaults -display none -no-reboot \
+      -kernel /work/kernel/vmlinuz -initrd /work/kernel/initrd.img \
+      -append "root=/dev/vda rw console=${console} panic=-1$3" \
+      -drive if=none,id=root,file=/work/root.img,format=raw \
+      -device virtio-blk-pci,drive=root \
+      -serial file:/work/serial.log || st=$?
+    grep -aq "${marker}" /work/serial.log
+  }
+  if [ "${arch}" = arm64 ]; then
+    for variant in "2||" "1||" "2|,gic-version=3|" "2|| nohz=off" "4||"; do
+      IFS='|' read -r smp mopt app <<< "${variant}"
+      ok=0 bad=0
+      for i in $(seq 1 20); do
+        if run_boot "${smp}" "${mopt}" "${app}"; then ok=$((ok+1)); else bad=$((bad+1)); cp /work/serial.log "/work/hang-${smp}${mopt}${app// /_}-${i}.log"; fi
+      done
+      echo "EXPERIMENT smp=${smp} M='${mopt}' append='${app}' ok=${ok} hang=${bad}" | tee -a /work/experiment.txt
+    done
+  fi
+  run_boot 2 "" "" || status=124
   echo "${accel} $((SECONDS - started)) ${status}" > /work/result
 }
 
@@ -130,6 +145,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
       "${outcome}" "${accel:-none}" "${seconds:-0}" "${booted:-none}"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
+[ -f "${work}/experiment.txt" ] && cat "${work}/experiment.txt" && head -c 6000 "$(ls ${work}/hang-* 2>/dev/null | head -1)" 2>/dev/null; true
 echo "${arch} kernel boot ${outcome} (accelerator ${accel:-none}, ${seconds:-0} s, release ${booted:-none})"
 if [ "${outcome}" != passed ]; then
   if [ -f "${work}/serial.log" ]; then
