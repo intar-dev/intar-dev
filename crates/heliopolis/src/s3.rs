@@ -27,6 +27,9 @@ const KNOWN_FOR: Duration = Duration::from_secs(60 * 60);
 /// Objects remembered at most; the memory is cleared when it would hold more.
 // ponytail: cleared whole when full, an LRU if a busy registry ever needs it.
 const KNOWN_MAX: usize = 200_000;
+/// How long after a delete nothing remembers its key: a cancelled or failed
+/// DELETE may still be applied by the bucket after Heliopolis gave up on it.
+const DELETED_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Store {
@@ -56,6 +59,8 @@ struct Known {
     /// or PUT remembers what it learnt only when no delete ran meanwhile: its
     /// answer may predate a delete that has since landed.
     deletes: u64,
+    /// Keys deleted lately, and when; see [`DELETED_FOR`].
+    deleted: HashMap<String, Instant>,
 }
 
 pub struct Listed {
@@ -270,7 +275,12 @@ impl Store {
     /// Remembers `key` unless a delete ran since `deletes` was read.
     fn remember(&self, key: &str, size: u64, deletes: u64) {
         let mut known = self.known();
-        if known.deletes != deletes {
+        if known.deletes != deletes
+            || known
+                .deleted
+                .get(key)
+                .is_some_and(|at| at.elapsed() < DELETED_FOR)
+        {
             return;
         }
         if known.objects.len() >= KNOWN_MAX && !known.objects.contains_key(key) {
@@ -283,6 +293,10 @@ impl Store {
         let mut known = self.known();
         known.deletes += 1;
         known.objects.remove(key);
+        if known.deleted.len() >= KNOWN_MAX {
+            known.deleted.retain(|_, at| at.elapsed() < DELETED_FOR);
+        }
+        known.deleted.insert(key.to_owned(), Instant::now());
     }
 
     /// Sends `request`, again while the bucket throttles it, waiting as its
@@ -433,6 +447,11 @@ mod tests {
         let before = store.deletes();
         assert!(store.delete("k").await.is_err());
         assert_eq!(store.deletes(), before + 2);
+        // the bucket may still apply it: nothing remembers the key for a while
+        store.remember("k", 3, store.deletes());
+        assert_eq!(store.recall("k"), None);
+        store.remember("other", 3, store.deletes());
+        assert_eq!(store.recall("other"), Some(3));
     }
 
     #[tokio::test]
