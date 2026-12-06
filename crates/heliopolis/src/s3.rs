@@ -33,10 +33,20 @@ pub struct Store {
     bucket: Bucket,
     credentials: Credentials,
     client: Client,
-    /// Objects known to exist, with their size and when that was learnt. A
-    /// manifest push checks every blob it names, two HEADs each; a pusher has
-    /// just written or asked about all of them, so they are answered from here.
-    known: Arc<Mutex<HashMap<String, (u64, Instant)>>>,
+    /// Objects known to exist; see [`Known`].
+    known: Arc<Mutex<Known>>,
+}
+
+/// Objects known to exist, with their size and when that was learnt. A
+/// manifest push checks every blob it names, two HEADs each; a pusher has just
+/// written or asked about all of them, so they are answered from here.
+#[derive(Default)]
+struct Known {
+    objects: HashMap<String, (u64, Instant)>,
+    /// Bumped by every delete, before and after it reaches the bucket. A HEAD
+    /// or PUT remembers what it learnt only when no delete ran meanwhile: its
+    /// answer may predate a delete that has since landed.
+    deletes: u64,
 }
 
 pub struct Listed {
@@ -108,6 +118,7 @@ impl Store {
         if let Some(size) = self.recall(key) {
             return Ok(Some(size));
         }
+        let deletes = self.deletes();
         let response = self
             .send(&format!("HEAD {key}"), || {
                 self.client.head(
@@ -126,7 +137,7 @@ impl Store {
                     .get(header::CONTENT_LENGTH)
                     .and_then(|value| value.to_str().ok()?.parse().ok())
                     .with_context(|| format!("HEAD {key}: no Content-Length"))?;
-                self.remember(key, size);
+                self.remember(key, size, deletes);
                 Ok(Some(size))
             }
             status => bail!("HEAD {key}: S3 answered {status}"),
@@ -136,6 +147,7 @@ impl Store {
     /// A body in memory is sent again when the bucket throttles it; a
     /// stream is sent once, and its caller's client tries again.
     pub async fn put(&self, key: &str, body: impl Into<Body>, length: u64) -> Result<()> {
+        let deletes = self.deletes();
         let body: Body = body.into();
         let request = |body: Body| {
             self.client
@@ -161,7 +173,7 @@ impl Store {
         if !response.status().is_success() {
             bail!("PUT {key}: S3 answered {}", response.status());
         }
-        self.remember(key, length);
+        self.remember(key, length, deletes);
         Ok(())
     }
 
@@ -172,7 +184,7 @@ impl Store {
 
     pub async fn delete(&self, key: &str) -> Result<()> {
         // Forgotten before, as a delete that fails may still have landed, and
-        // after, as a HEAD that ran meanwhile may have remembered it again.
+        // after, so no HEAD or PUT that overlapped it remembers it again.
         self.forget(key);
         let response = self
             .send(&format!("DELETE {key}"), || {
@@ -230,31 +242,37 @@ impl Store {
         }
     }
 
-    fn recall(&self, key: &str) -> Option<u64> {
-        let known = self
-            .known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let &(size, at) = known.get(key)?;
-        (at.elapsed() < KNOWN_FOR).then_some(size)
-    }
-
-    fn remember(&self, key: &str, size: u64) {
-        let mut known = self
-            .known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if known.len() >= KNOWN_MAX && !known.contains_key(key) {
-            known.clear();
-        }
-        known.insert(key.to_owned(), (size, Instant::now()));
-    }
-
-    fn forget(&self, key: &str) {
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.known
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key);
+    }
+
+    fn recall(&self, key: &str) -> Option<u64> {
+        let &(size, at) = self.known().objects.get(key)?;
+        (at.elapsed() < KNOWN_FOR).then_some(size)
+    }
+
+    fn deletes(&self) -> u64 {
+        self.known().deletes
+    }
+
+    /// Remembers `key` unless a delete ran since `deletes` was read.
+    fn remember(&self, key: &str, size: u64, deletes: u64) {
+        let mut known = self.known();
+        if known.deletes != deletes {
+            return;
+        }
+        if known.objects.len() >= KNOWN_MAX && !known.objects.contains_key(key) {
+            known.objects.clear();
+        }
+        known.objects.insert(key.to_owned(), (size, Instant::now()));
+    }
+
+    fn forget(&self, key: &str) {
+        let mut known = self.known();
+        known.deletes += 1;
+        known.objects.remove(key);
     }
 
     /// Sends `request`, again while the bucket throttles it, waiting as its
@@ -386,6 +404,17 @@ mod tests {
         store.delete("k").await.expect("delete");
         assert_eq!(store.head("k").await.expect("head"), Some(3));
         assert_eq!(seen.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_overlapped_a_delete_is_not_remembered() {
+        let (store, seen) = bucket(0).await;
+        let before = store.deletes();
+        store.forget("k"); // a delete runs while the HEAD is out
+        store.remember("k", 3, before);
+        assert_eq!(store.recall("k"), None);
+        assert_eq!(store.head("k").await.expect("head"), Some(3));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
