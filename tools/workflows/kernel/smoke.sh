@@ -70,11 +70,11 @@ EOF_INIT
   # Apple hardware) a guest's timer interrupts are lost at random points,
   # about one boot in four (kernel.yml, December 2026: hangs at any point from
   # 0.009 s to after /init, with 1, 2 or 4 CPUs), and such a boot never
-  # finishes. So only a timeout is tried again, up to three
+  # finishes. So only a timeout is tried again, up to five
   # times: a kernel that hangs by itself hangs every time, and anything else
   # (a panic, a wrong release) still fails on the first boot. A good boot
   # takes about 2 s with KVM.
-  for attempt in 1 2 3; do
+  for attempt in 1 2 3 4 5; do
     status=0
     timeout "${limit}" "${qemu}" \
       -M "${machine}" -accel "${accel}" -cpu "${cpu}" -smp 2 -m 1024 \

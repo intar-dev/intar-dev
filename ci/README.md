@@ -214,7 +214,7 @@ builder would compile it under emulation, for hours.
   of its own because on the arm64 profile a KVM guest booted right after the
   compile, on the same runner, stalls on its first disk reads. Even on a fresh
   runner about one arm64 boot in four loses its timer interrupts and hangs, so
-  `smoke.sh` boots up to three times, again only after a KVM timeout.
+  `smoke.sh` boots up to five times, again only after a KVM timeout.
 - **`publish`** attests both files and publishes them as the release
   `kernel/v<set>`: draft, upload, compare, publish, never "latest". A set
   that is already published must hold these exact bytes.
