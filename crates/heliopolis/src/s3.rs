@@ -1,7 +1,11 @@
 //! The bucket: presigned SigV4 requests (`rusty-s3`) sent with reqwest, so
 //! any S3 provider that takes path-style requests works.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Body, Client, RequestBuilder, Response, StatusCode, header};
@@ -16,11 +20,23 @@ const THROTTLED_TRIES: u32 = 6;
 /// The first wait after a throttled try, doubled for each further one.
 const THROTTLED_WAIT: Duration = Duration::from_millis(200);
 
+/// How long the store trusts an object it wrote or saw without asking the
+/// bucket again. Only Heliopolis deletes objects, and its deletes forget them
+/// at once; this bounds a delete made in the bucket behind its back.
+const KNOWN_FOR: Duration = Duration::from_secs(60 * 60);
+/// Objects remembered at most; the memory is cleared when it would hold more.
+// ponytail: cleared whole when full, an LRU if a busy registry ever needs it.
+const KNOWN_MAX: usize = 200_000;
+
 #[derive(Clone)]
 pub struct Store {
     bucket: Bucket,
     credentials: Credentials,
     client: Client,
+    /// Objects known to exist, with their size and when that was learnt. A
+    /// manifest push checks every blob it names, two HEADs each; a pusher has
+    /// just written or asked about all of them, so they are answered from here.
+    known: Arc<Mutex<HashMap<String, (u64, Instant)>>>,
 }
 
 pub struct Listed {
@@ -46,6 +62,7 @@ impl Store {
             bucket,
             credentials,
             client,
+            known: Arc::default(),
         })
     }
 
@@ -88,6 +105,9 @@ impl Store {
 
     /// The size of `key`, or None when it does not exist.
     pub async fn head(&self, key: &str) -> Result<Option<u64>> {
+        if let Some(size) = self.recall(key) {
+            return Ok(Some(size));
+        }
         let response = self
             .send(&format!("HEAD {key}"), || {
                 self.client.head(
@@ -100,12 +120,15 @@ impl Store {
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             // `content_length()` is the body's, which a HEAD does not have.
-            status if status.is_success() => response
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok()?.parse().ok())
-                .map(Some)
-                .with_context(|| format!("HEAD {key}: no Content-Length")),
+            status if status.is_success() => {
+                let size = response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok()?.parse().ok())
+                    .with_context(|| format!("HEAD {key}: no Content-Length"))?;
+                self.remember(key, size);
+                Ok(Some(size))
+            }
             status => bail!("HEAD {key}: S3 answered {status}"),
         }
     }
@@ -138,6 +161,7 @@ impl Store {
         if !response.status().is_success() {
             bail!("PUT {key}: S3 answered {}", response.status());
         }
+        self.remember(key, length);
         Ok(())
     }
 
@@ -147,6 +171,9 @@ impl Store {
     }
 
     pub async fn delete(&self, key: &str) -> Result<()> {
+        // Forgotten before, as a delete that fails may still have landed, and
+        // after, as a HEAD that ran meanwhile may have remembered it again.
+        self.forget(key);
         let response = self
             .send(&format!("DELETE {key}"), || {
                 self.client.delete(
@@ -156,6 +183,7 @@ impl Store {
                 )
             })
             .await?;
+        self.forget(key);
         // S3 answers 204 whether or not the object existed.
         if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
             bail!("DELETE {key}: S3 answered {}", response.status());
@@ -200,6 +228,33 @@ impl Store {
                 None => return Ok(listed),
             }
         }
+    }
+
+    fn recall(&self, key: &str) -> Option<u64> {
+        let known = self
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let &(size, at) = known.get(key)?;
+        (at.elapsed() < KNOWN_FOR).then_some(size)
+    }
+
+    fn remember(&self, key: &str, size: u64) {
+        let mut known = self
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.len() >= KNOWN_MAX && !known.contains_key(key) {
+            known.clear();
+        }
+        known.insert(key.to_owned(), (size, Instant::now()));
+    }
+
+    fn forget(&self, key: &str) {
+        self.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
     }
 
     /// Sends `request`, again while the bucket throttles it, waiting as its
@@ -317,6 +372,20 @@ mod tests {
         let (store, seen) = bucket(2).await;
         assert_eq!(store.head("k").await.expect("head"), Some(3));
         assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_known_object_is_not_asked_for_again_until_it_is_deleted() {
+        let (store, seen) = bucket(0).await;
+        assert_eq!(store.head("k").await.expect("head"), Some(3));
+        assert_eq!(store.head("k").await.expect("head"), Some(3));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        store.put_bytes("w", vec![0; 5]).await.expect("put");
+        assert_eq!(store.head("w").await.expect("head"), Some(5));
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        store.delete("k").await.expect("delete");
+        assert_eq!(store.head("k").await.expect("head"), Some(3));
+        assert_eq!(seen.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

@@ -15,6 +15,12 @@ export function heliopolisEnabled(env: HeliopolisEnv): boolean {
 
 const TOKEN_SECONDS = 300;
 const REQUEST_MS = 30_000;
+/**
+ * A manifest push makes Heliopolis check every blob the manifest names in its
+ * bucket first: a kubeadm machine names some 470, and that takes longer than
+ * {@link REQUEST_MS} when the bucket is slow. The CLI waits 300 s for the push.
+ */
+const MANIFEST_PUSH_MS = 240_000;
 
 /**
  * Heliopolis could not answer: it failed, timed out, or refused the Worker's
@@ -23,13 +29,13 @@ const REQUEST_MS = 30_000;
 export class HeliopolisUnavailable extends Error {}
 
 /** A request to Heliopolis, its failures all {@link HeliopolisUnavailable}. */
-async function request(env: HeliopolisEnv, path: string, init: RequestInit): Promise<Response> {
+async function request(env: HeliopolisEnv, path: string, init: RequestInit, timeoutMs = REQUEST_MS): Promise<Response> {
   try {
     const key = env.HELIOPOLIS_TOKEN_KEY!.trim();
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${await workerToken(key)}`);
     return await fetch(`${env.HELIOPOLIS_URL!.trim().replace(/\/+$/, "")}${path}`, {
-      ...init, headers, signal: AbortSignal.timeout(REQUEST_MS),
+      ...init, headers, signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     throw new HeliopolisUnavailable(`Heliopolis ${path}: ${String(error)}`);
@@ -65,7 +71,7 @@ export async function heliopolisPushManifest(
     method: "PUT",
     headers: { "content-type": mediaType },
     body: bytes,
-  });
+  }, MANIFEST_PUSH_MS);
   await response.body?.cancel();
   if (response.status === 201) return true;
   if (response.status === 400) return false;
