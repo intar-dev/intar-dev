@@ -485,11 +485,11 @@ const KERNEL_ARTIFACT_RELEASES: &str = "https://github.com/intar-dev/intar-dev/r
 /// set; these pins are what an image trusts, the release is only where the
 /// bytes are kept. A profile change needs new pins: run the workflow on the
 /// branch, then put the checksums it prints here.
-pub const KERNEL_ARTIFACT_SET: &str = "94b056cd7aba";
+pub const KERNEL_ARTIFACT_SET: &str = "a56b9fe30360";
 const KERNEL_ARTIFACT_SHA256_AMD64: &str =
-    "652c9b7fe85511a91fc05cffac6e9b03be5995289f380743d1d5c9de3ae6e645";
+    "f8d99fe9934dd9d977d259d22e867064f40f96b38630ff59f06b82c1f8a869f4";
 const KERNEL_ARTIFACT_SHA256_ARM64: &str =
-    "8a19a57219b1076b0c046f0507048874c96aad5ad81da8757d4a79e133fbc16a";
+    "2ef9c715cf8d1e28b3714b3e1c86701e1adab5c61e9c1007178419ec516e92f3";
 
 /// The identity of the kernels this source builds, for both architectures:
 /// every input that decides a published file's bytes.
