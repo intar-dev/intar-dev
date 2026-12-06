@@ -217,6 +217,8 @@ pub const KERNEL_REQUIRED_BUILTINS: &[&str] = &[
     "CONFIG_NETFILTER_XT_TARGET_CT",
     "CONFIG_NETFILTER_XT_TARGET_TPROXY",
     "CONFIG_NETFILTER_XT_MATCH_SOCKET",
+    "CONFIG_IP_MULTIPLE_TABLES",
+    "CONFIG_IPV6_MULTIPLE_TABLES",
     // Cilium's transparent encryption: WireGuard and IPsec.
     "CONFIG_WIREGUARD",
     "CONFIG_XFRM_USER",
@@ -482,11 +484,11 @@ const KERNEL_ARTIFACT_RELEASES: &str = "https://github.com/intar-dev/intar-dev/r
 /// set; these pins are what an image trusts, the release is only where the
 /// bytes are kept. A profile change needs new pins: run the workflow on the
 /// branch, then put the checksums it prints here.
-pub const KERNEL_ARTIFACT_SET: &str = "20144cb12cb1";
+pub const KERNEL_ARTIFACT_SET: &str = "94b056cd7aba";
 const KERNEL_ARTIFACT_SHA256_AMD64: &str =
-    "d5ac2e7736b146e0defe7595eaff43773bcea037b5ce80361d5dcef2aa839efb";
+    "652c9b7fe85511a91fc05cffac6e9b03be5995289f380743d1d5c9de3ae6e645";
 const KERNEL_ARTIFACT_SHA256_ARM64: &str =
-    "dab8cf77d0d47f117210d1406304d14adad2318416edea93860795287d2e5360";
+    "8a19a57219b1076b0c046f0507048874c96aad5ad81da8757d4a79e133fbc16a";
 
 /// The identity of the kernels this source builds, for both architectures:
 /// every input that decides a published file's bytes.

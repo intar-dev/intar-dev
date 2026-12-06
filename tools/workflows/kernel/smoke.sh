@@ -19,7 +19,7 @@ snapshot=20261105T000000Z
 ca=/etc/ssl/certs/ca-certificates.crt
 
 in_container() {
-  local arch="${KERNEL_ARCH}" qemu machine console accel cpu started status=0
+  local arch="${KERNEL_ARCH}" qemu machine console accel cpu limit attempt started status=0
 
   rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
   cat > /etc/apt/sources.list <<EOF_APT
@@ -63,19 +63,32 @@ EOF_INIT
   truncate -s 64M /work/root.img
   mke2fs -q -F -t ext4 -d /work/root /work/root.img
 
-  if [ -w /dev/kvm ]; then accel=kvm cpu=host; else accel=tcg cpu=max; fi
+  if [ -w /dev/kvm ]; then accel=kvm cpu=host limit=120; else accel=tcg cpu=max limit=600; fi
   started="${SECONDS}"
   # panic=-1 with -no-reboot ends QEMU at once when the kernel panics; the
-  # timeout is for an emulated boot that hangs.
-  timeout 600 "${qemu}" \
-    -M "${machine}" -accel "${accel}" -cpu "${cpu}" -smp 2 -m 1024 \
-    -nodefaults -display none -no-reboot \
-    -kernel /work/kernel/vmlinuz -initrd /work/kernel/initrd.img \
-    -append "root=/dev/vda rw console=${console} panic=-1" \
-    -drive if=none,id=root,file=/work/root.img,format=raw \
-    -device virtio-blk-pci,drive=root \
-    -serial file:/work/serial.log || status=$?
-  echo "${accel} $((SECONDS - started)) ${status}" > /work/result
+  # timeout is for a boot that hangs. On the arm64 runner (Linux nested on
+  # Apple hardware) a guest's timer interrupts are lost at random points,
+  # about one boot in four (kernel.yml, December 2026: hangs at any point from
+  # 0.009 s to after /init, with 1, 2 or 4 CPUs), and such a boot never
+  # finishes. So only a timeout is tried again, up to five
+  # times: a kernel that hangs by itself hangs every time, and anything else
+  # (a panic, a wrong release) still fails on the first boot. A good boot
+  # takes about 2 s with KVM.
+  for attempt in 1 2 3 4 5; do
+    status=0
+    timeout "${limit}" "${qemu}" \
+      -M "${machine}" -accel "${accel}" -cpu "${cpu}" -smp 2 -m 1024 \
+      -nodefaults -display none -no-reboot \
+      -kernel /work/kernel/vmlinuz -initrd /work/kernel/initrd.img \
+      -append "root=/dev/vda rw console=${console} panic=-1" \
+      -drive if=none,id=root,file=/work/root.img,format=raw \
+      -device virtio-blk-pci,drive=root \
+      -serial "file:/work/serial-${attempt}.log" || status=$?
+    cp "/work/serial-${attempt}.log" /work/serial.log
+    # Emulated (no KVM) boots do not lose timers; one 600 s boot is enough.
+    if [ "${status}" -ne 124 ] || [ "${accel}" != kvm ]; then break; fi
+  done
+  echo "${accel} $((SECONDS - started)) ${status} ${attempt}" > /work/result
 }
 
 if [ "${1:-}" = --in-container ]; then
@@ -106,8 +119,8 @@ docker run --rm "${kvm[@]}" \
   --env KERNEL_ARCH="${arch}" \
   "${image}" bash /smoke.sh --in-container || container=$?
 
-accel='' seconds='' qemu_status=''
-if [ -f "${work}/result" ]; then read -r accel seconds qemu_status < "${work}/result"; fi
+accel='' seconds='' qemu_status='' attempts=''
+if [ -f "${work}/result" ]; then read -r accel seconds qemu_status attempts < "${work}/result"; fi
 booted=''
 if [ -f "${work}/serial.log" ]; then
   booted="$(grep -a -o -m 1 "${marker} [A-Za-z0-9._+-]*" "${work}/serial.log" | cut -d' ' -f2 || true)"
@@ -126,11 +139,11 @@ fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     printf '### %s kernel boot\n\n' "${arch}"
-    printf -- '- result: %s\n- accelerator: %s\n- seconds: %s\n- release: %s\n' \
-      "${outcome}" "${accel:-none}" "${seconds:-0}" "${booted:-none}"
+    printf -- '- result: %s\n- accelerator: %s\n- seconds: %s\n- boots: %s\n- release: %s\n' \
+      "${outcome}" "${accel:-none}" "${seconds:-0}" "${attempts:-0}" "${booted:-none}"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
-echo "${arch} kernel boot ${outcome} (accelerator ${accel:-none}, ${seconds:-0} s, release ${booted:-none})"
+echo "${arch} kernel boot ${outcome} (accelerator ${accel:-none}, ${seconds:-0} s, ${attempts:-0} boots, release ${booted:-none})"
 if [ "${outcome}" != passed ]; then
   if [ -f "${work}/serial.log" ]; then
     echo '--- the end of the serial console ---' >&2
