@@ -62,9 +62,9 @@ describe("rehearsal entrypoint", () => {
       // The baseline production serves, and the migration that drops what
       // approval, rollback and play left.
       expect(evidence.baselineTags).toHaveLength(53);
-      expect(evidence.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_careful_tomas", "0056_fuzzy_black_tarantula"]);
-      expect(evidence.appliedMigrationCount).toBe(57);
-      expect(evidence.committedMigrationCount).toBe(57);
+      expect(evidence.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_careful_tomas", "0056_fuzzy_black_tarantula", "0057_supreme_madame_masque"]);
+      expect(evidence.appliedMigrationCount).toBe(58);
+      expect(evidence.committedMigrationCount).toBe(58);
       expect(evidence.foreignKeyViolations).toBe(0);
       expect(evidence.droppedTables).toEqual(["organization_entitlements", "scenario_revision_holds"]);
       expect(evidence.preservedRows).toBeGreaterThan(0);
@@ -78,7 +78,7 @@ describe("rehearsal entrypoint", () => {
       // The disposable database is deleted in the entrypoint's finally block,
       // so the run leaves nothing behind.
       expect(log.requests.some((entry) => entry.startsWith("DELETE"))).toBe(true);
-      expect(log.ledgerRows).toBe(57);
+      expect(log.ledgerRows).toBe(58);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

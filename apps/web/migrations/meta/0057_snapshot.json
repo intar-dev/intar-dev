@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "1e5a17c4-cd5b-4708-971d-b9214064eb2a",
-  "prevId": "5761dad9-22b4-49fc-b938-8211ab419990",
+  "id": "05d77cdc-0326-4ebb-940c-5f93b92280d5",
+  "prevId": "1e5a17c4-cd5b-4708-971d-b9214064eb2a",
   "tables": {
     "access_events": {
       "name": "access_events",
@@ -6451,6 +6451,14 @@
             "user_id",
             "scenario_id",
             "created_at"
+          ],
+          "isUnique": false
+        },
+        "scenario_runs_scenario_rev_idx": {
+          "name": "scenario_runs_scenario_rev_idx",
+          "columns": [
+            "scenario_id",
+            "scenario_rev"
           ],
           "isUnique": false
         },

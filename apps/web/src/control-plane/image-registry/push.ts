@@ -11,7 +11,7 @@ import {
 import validateManifest from "@/generated/contracts/oci-manifest-v1.validate";
 import validateMachineConfig from "@/generated/contracts/oci-machine-config-v1.validate";
 import validateKinoConfig from "@/generated/contracts/oci-kino-config-v1.validate";
-import { imageKeptSql, KEPT_REVISIONS_CTE } from "@/lib/kept-revisions";
+import { imageKeptSql, KEPT_REVISIONS_CTE, keptBuildKeysCte } from "@/lib/kept-revisions";
 import {
   liveWriterSql,
   readRegistryAuth,
@@ -513,7 +513,8 @@ async function recordPipelineImage(
   // ponytail: read before the insert, so results recorded at once can pass it
   // together; put it into the insert if a scope ever gets near its quota.
   const used = await env.DB.prepare(
-    `WITH ${KEPT_REVISIONS_CTE}
+    `WITH ${KEPT_REVISIONS_CTE},
+          ${keptBuildKeysCte("(SELECT scope_key FROM pipeline_upload_sessions WHERE id = ?1)")}
      SELECT session.scope_key AS scope_key,
             (SELECT COALESCE(SUM(image.size_bytes), 0) FROM scope_machine_images image
               WHERE image.scope_key = session.scope_key
@@ -678,7 +679,8 @@ export async function handleClusterResult(
   // set's keys hold now.
   // ponytail: read before the batch, as for a single key.
   const used = await env.DB.prepare(
-    `WITH ${KEPT_REVISIONS_CTE}
+    `WITH ${KEPT_REVISIONS_CTE},
+          ${keptBuildKeysCte("(SELECT scope_key FROM pipeline_upload_sessions WHERE id = ?1)")}
      SELECT session.scope_key AS scope_key,
             (SELECT COALESCE(SUM(image.size_bytes), 0) FROM scope_machine_images image
               WHERE image.scope_key = session.scope_key
