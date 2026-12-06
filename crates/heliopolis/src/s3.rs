@@ -40,6 +40,15 @@ pub struct Store {
 /// Objects known to exist, with their size and when that was learnt. A
 /// manifest push checks every blob it names, two HEADs each; a pusher has just
 /// written or asked about all of them, so they are answered from here.
+/// Forgets its key when dropped.
+struct Forget<'a>(&'a Store, &'a str);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.forget(self.1);
+    }
+}
+
 #[derive(Default)]
 struct Known {
     objects: HashMap<String, (u64, Instant)>,
@@ -184,8 +193,10 @@ impl Store {
 
     pub async fn delete(&self, key: &str) -> Result<()> {
         // Forgotten before, as a delete that fails may still have landed, and
-        // after, so no HEAD or PUT that overlapped it remembers it again.
+        // after, so no HEAD or PUT that overlapped it remembers it again: the
+        // guard forgets it however this ends, an error or a dropped request.
         self.forget(key);
+        let _after = Forget(self, key);
         let response = self
             .send(&format!("DELETE {key}"), || {
                 self.client.delete(
@@ -195,7 +206,6 @@ impl Store {
                 )
             })
             .await?;
-        self.forget(key);
         // S3 answers 204 whether or not the object existed.
         if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
             bail!("DELETE {key}: S3 answered {}", response.status());
@@ -415,6 +425,14 @@ mod tests {
         assert_eq!(store.recall("k"), None);
         assert_eq!(store.head("k").await.expect("head"), Some(3));
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_fails_still_forgets_after_it() {
+        let (store, _) = bucket(u32::MAX).await;
+        let before = store.deletes();
+        assert!(store.delete("k").await.is_err());
+        assert_eq!(store.deletes(), before + 2);
     }
 
     #[tokio::test]
