@@ -35,16 +35,28 @@ export const KEPT_REVISIONS_CTE = `kept_revisions AS (
                 WHERE execution.id = run.runtime_execution_id AND execution.state IN (${ACTIVE_EXECUTIONS})))))`;
 
 /**
- * Holds while a kept revision of the image's own scope names its build key
- * (`image`, an alias of `scope_machine_images`): the images a scope's quota
- * counts. Needs `KEPT_REVISIONS_CTE`.
+ * `kept_build_keys(build_key)`: the build keys a kept revision of the scope
+ * `scope` (an SQL expression) names, the images its quota counts. Needs
+ * `KEPT_REVISIONS_CTE` before it. Materialized, so a query reads the kept
+ * revisions once, not once per image row: per row it read millions of rows
+ * and overloaded D1 whenever builds recorded results.
+ */
+export function keptBuildKeysCte(scope: string): string {
+  return `kept_build_keys AS MATERIALIZED (
+    SELECT DISTINCT json_extract(machine.value, '$.build_key') AS build_key
+      FROM kept_revisions kept
+      JOIN scenarios scenario ON scenario.id = kept.scenario_id,
+      json_each(kept.doc_json, '$.machines') machine
+     WHERE scenario.scope_key = ${scope})`;
+}
+
+/**
+ * Holds while a kept revision of the image's scope names its build key
+ * (`image`, an alias of `scope_machine_images` in the scope given to
+ * `keptBuildKeysCte`): the images a scope's quota counts.
  */
 export function imageKeptSql(image: string): string {
-  return `EXISTS (SELECT 1 FROM kept_revisions kept
-                    JOIN scenarios scenario ON scenario.id = kept.scenario_id,
-                    json_each(kept.doc_json, '$.machines') machine
-                   WHERE scenario.scope_key = ${image}.scope_key
-                     AND json_extract(machine.value, '$.build_key') = ${image}.build_key)`;
+  return `${image}.build_key IN (SELECT build_key FROM kept_build_keys)`;
 }
 
 /**

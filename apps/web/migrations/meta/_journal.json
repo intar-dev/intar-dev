@@ -400,6 +400,13 @@
       "when": 1796210353021,
       "tag": "0056_fuzzy_black_tarantula",
       "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "6",
+      "when": 1796561274138,
+      "tag": "0057_supreme_madame_masque",
+      "breakpoints": true
     }
   ]
 }

@@ -131,6 +131,8 @@ export const scenarioRuns = sqliteTable(
       table.scenarioId,
       table.createdAt,
     ),
+    // The kept revisions ask, per revision, for the runs started from it.
+    index("scenario_runs_scenario_rev_idx").on(table.scenarioId, table.scenarioRev),
     index("scenario_runs_host_idx").on(table.hostId, table.createdAt),
     index("scenario_runs_organization_idx").on(
       table.organizationId,

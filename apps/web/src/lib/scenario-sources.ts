@@ -55,7 +55,7 @@ import {
   type RepositoryHead,
 } from "@/lib/github-app";
 import { createAppId } from "@/lib/id";
-import { imageKeptSql, KEPT_REVISIONS_CTE } from "@/lib/kept-revisions";
+import { imageKeptSql, KEPT_REVISIONS_CTE, keptBuildKeysCte } from "@/lib/kept-revisions";
 import {
   PIPELINE_OPEN_SESSIONS_PER_SCOPE,
   PIPELINE_SESSION_WINDOW_MS,
@@ -396,7 +396,7 @@ async function scenarioSourceUsage(scopeKey: string): Promise<ScenarioSourceUsag
     ).bind(scopeKey, now, now - PIPELINE_SESSION_WINDOW_MS),
     // ponytail: every image row of the scope is read to count it; a scope has tens.
     env.DB.prepare(
-      `WITH ${KEPT_REVISIONS_CTE}
+      `WITH ${KEPT_REVISIONS_CTE}, ${keptBuildKeysCte("?1")}
        SELECT image.*, ${imageKeptSql("image")} AS counted
          FROM scope_machine_images image WHERE image.scope_key = ?1
         ORDER BY image.created_at DESC, image.build_key, image.architecture`,

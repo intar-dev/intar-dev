@@ -1,0 +1,1 @@
+CREATE INDEX `scenario_runs_scenario_rev_idx` ON `scenario_runs` (`scenario_id`,`scenario_rev`);
