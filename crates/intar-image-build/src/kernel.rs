@@ -219,6 +219,7 @@ pub const KERNEL_REQUIRED_BUILTINS: &[&str] = &[
     "CONFIG_NETFILTER_XT_MATCH_SOCKET",
     "CONFIG_IP_MULTIPLE_TABLES",
     "CONFIG_IPV6_MULTIPLE_TABLES",
+    "CONFIG_CGROUP_NET_CLASSID",
     // Cilium's transparent encryption: WireGuard and IPsec.
     "CONFIG_WIREGUARD",
     "CONFIG_XFRM_USER",
