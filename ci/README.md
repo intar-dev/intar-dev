@@ -212,7 +212,9 @@ builder would compile it under emulation, for hours.
   boots the file `build` kept in QEMU, in the same pinned image, to an
   `/sbin/init` on a virtio disk that prints the kernel's release. It is a job
   of its own because on the arm64 profile a KVM guest booted right after the
-  compile, on the same runner, stalls on its first disk reads.
+  compile, on the same runner, stalls on its first disk reads. Even on a fresh
+  runner about one arm64 boot in four loses its timer interrupts and hangs, so
+  `smoke.sh` boots up to three times, again only after a KVM timeout.
 - **`publish`** attests both files and publishes them as the release
   `kernel/v<set>`: draft, upload, compare, publish, never "latest". A set
   that is already published must hold these exact bytes.
