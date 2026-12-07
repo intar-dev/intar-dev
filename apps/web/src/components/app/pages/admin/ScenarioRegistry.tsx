@@ -56,7 +56,7 @@ export function scenarioState(scenario: AdministeredScenario): { word: string; t
   if (!scenario.enabled) return { word: "Disabled", tone: "muted" };
   if (Object.keys(scenario.verifyRuns).length) return { word: "Verifying", tone: "live" };
   const candidate = scenario.candidateRev !== scenario.liveRev
-    ? scenario.revisions.find((revision) => revision.rev === scenario.candidateRev)
+    ? scenario.revisions.find((revision) => revision.rev === scenario.candidateRev && !revision.sameAsLive)
     : undefined;
   if (scenario.sourceJob?.failed || candidate?.state === "failed") return { word: "Failed", tone: "danger" };
   if (candidate?.state === "building") return { word: "Building", tone: "pending" };
