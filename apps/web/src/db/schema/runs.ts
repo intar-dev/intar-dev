@@ -6,6 +6,7 @@ import {
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import type { SignedCredential } from "@/lib/openbadges";
 import type { RevisionTaskV1 } from "@/generated/contracts/scenario-revision-v1";
 import { organization, user } from "./core";
 import { agentHosts } from "./platform";
@@ -185,6 +186,33 @@ export const courseUnitCompletions = sqliteTable(
       table.scopeKey,
       table.courseId,
       table.lectureId,
+    ),
+  ],
+);
+
+/**
+ * An Open Badges 3.0 credential for a completed course. The signed credential
+ * is stored verbatim and served as is; it is never re-signed.
+ */
+export const courseBadges = sqliteTable(
+  "course_badges",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    scopeKey: text("scope_key").notNull(),
+    courseId: text("course_id").notNull(),
+    courseTitle: text("course_title").notNull(),
+    issuedAt: integer("issued_at").notNull(),
+    credential: jsonText<SignedCredential>("credential_json").notNull(),
+    createdAt: integer("created_at").notNull().default(nowMsDefault),
+  },
+  (table) => [
+    uniqueIndex("course_badges_course_uidx").on(
+      table.userId,
+      table.scopeKey,
+      table.courseId,
     ),
   ],
 );

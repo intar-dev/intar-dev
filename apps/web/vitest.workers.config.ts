@@ -25,6 +25,7 @@ export default defineConfig({
           KINO_PINS_JSON:
             '{"3":{"current":"sha256:ba84da6c273cceb718a63a6374ceeebc4ad862fd4098e570ed71937fe01b4639","previous":null,"arm64":{"current":"sha256:97dacd4f819cdd85e9f25f5cc8d994d5771b1838c951b828a7fcb10e3f31daa3"}}}',
           GITHUB_APP_WEBHOOK_SECRET: "test-github-webhook-secret",
+          OPENBADGES_ED25519_SEED: "11".repeat(32),
           REGISTRY_PUBLISH_TOKEN: "test-publish-token",
           SCENARIO_RUN_KEY_ENCRYPTION_SECRET: "test-run-key-secret",
           STARGATE_ADMIN_AUTH_AUDIENCE: "stargate-admin",
@@ -73,9 +74,11 @@ export default defineConfig({
     }),
   ],
   resolve: {
-    alias: {
-      "@": fileURLToPath(new URL("./src", import.meta.url)),
-    },
+    alias: [
+      { find: "@", replacement: fileURLToPath(new URL("./src", import.meta.url)) },
+      // jsonld's Node entry pulls in undici, which workerd cannot load.
+      { find: /^jsonld$/, replacement: "jsonld/dist/jsonld.esm.min.js" },
+    ],
   },
   test: {
     include: ["src/**/*.workers.test.ts"],
