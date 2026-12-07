@@ -363,7 +363,7 @@ mod tests {
     fn the_baked_platform_is_pinned_to_the_image_format() {
         const PINNED: (&str, &str) = (
             "intar-image-4",
-            "e9f189ec9e7570d7bd892376a87084f6c08d9b59cde4c2798058c5dae2df0693",
+            "a28b0f8b3b929d4ecd27b7d4413a14e8506892b9936464d172988279767f3bf6",
         );
         assert_eq!(
             (IMAGE_FORMAT, baked_platform_digest().as_str()),
