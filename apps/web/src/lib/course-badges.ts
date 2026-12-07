@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { and, eq, max } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
-import { courseBadges, courseUnitCompletions, user } from "@/db/schema";
+import { agentHosts, courseBadges, courseUnitCompletions, scenarioRuns, user } from "@/db/schema";
 import { appError } from "@/lib/app-error";
 import {
   listCourseCatalogForUser,
@@ -93,7 +93,38 @@ export async function findCourseBadgeId(
 }
 
 /**
- * Issues the badge for a public course whose every lecture the user completed.
+ * The lab lectures of a public course the user completed in a run intar can
+ * vouch for: one on intar's own servers. A local desktop run, or one on a
+ * learner's or an organization's server, reports its own checks, so it counts
+ * as progress but never toward a badge. A completion whose run was deleted
+ * cannot be proven either.
+ */
+async function verifiedLabLectureIds(
+  db: DrizzleD1Database,
+  userId: string,
+  courseId: string,
+): Promise<string[]> {
+  const rows = await db
+    .select({ lectureId: courseUnitCompletions.lectureId })
+    .from(courseUnitCompletions)
+    .innerJoin(scenarioRuns, eq(scenarioRuns.runId, courseUnitCompletions.sourceRunId))
+    .innerJoin(agentHosts, eq(agentHosts.id, scenarioRuns.hostId))
+    .where(
+      and(
+        eq(courseUnitCompletions.userId, userId),
+        eq(courseUnitCompletions.scopeKey, PUBLIC_COURSE_CATALOG_SCOPE),
+        eq(courseUnitCompletions.courseId, courseId),
+        eq(scenarioRuns.userId, userId),
+        eq(scenarioRuns.runtime, "platform"),
+        eq(agentHosts.scope, "platform"),
+      ),
+    );
+  return rows.map((row) => row.lectureId);
+}
+
+/**
+ * Issues the badge for a public course whose every lecture the user completed,
+ * every lab among them on intar's servers.
  * A second claim returns the badge already issued.
  */
 export async function claimCourseBadge(input: {
@@ -115,6 +146,17 @@ export async function claimCourseBadge(input: {
     course.lectures.some((lecture) => lecture.state !== "completed")
   ) {
     throw appError(409, "course_not_completed", "complete every lecture first");
+  }
+  const labs = course.lectures.filter((lecture) => lecture.scenarioId !== null);
+  if (labs.length > 0) {
+    const verified = new Set(await verifiedLabLectureIds(db, userId, courseId));
+    if (labs.some((lab) => !verified.has(lab.lectureId))) {
+      throw appError(
+        409,
+        "course_labs_unverified",
+        "finish every lab in a run on intar's servers to earn the badge",
+      );
+    }
   }
 
   const key = await badgeKey();
