@@ -113,6 +113,7 @@ import (
 				steps: [
 					gha.#Checkout & {uses: gha.pin."nscloud-checkout".ref},
 					gha.#SetupCuenv,
+					gha.#SetupRemoteCache,
 					for step in lane.setup {step},
 					for task in lane.dist.build {gha.#Run & {name: task, #task: task}},
 					_upload[id],

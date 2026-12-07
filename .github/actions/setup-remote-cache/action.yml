@@ -1,0 +1,102 @@
+name: Set up the remote cache
+description: Point cuenv at the Namespace Bazel cache the runner provides, read-only except for the merge queue.
+
+# Checkout and setup-cuenv stay with the caller. A runner without a Namespace
+# Bazel cache, or a non-Linux one, gets CUENV_REMOTE_CACHE cleared, so cuenv
+# uses its local cache without retrying a host that does not exist.
+#
+# A pull request runs branch code and never uploads. Only a merge group, which
+# ci.yml runs on main's rebased tip, may publish, and it keeps its local cache
+# apart from the pull requests' so a branch cannot seed it.
+runs:
+  using: composite
+  steps:
+    - name: Find the Namespace Bazel cache
+      shell: bash
+      env:
+        TRUSTED: ${{ github.event_name == 'merge_group' && 'true' || 'false' }}
+      run: |
+        set -euo pipefail
+        if [ "$(uname -s)" != "Linux" ]; then
+          printf 'CUENV_REMOTE_CACHE=\nCUENV_REMOTE_CACHE_UPLOAD=false\n' >> "${GITHUB_ENV}"
+          exit 0
+        fi
+        python3 -I - "${GITHUB_ENV}" <<'PY'
+        import json, os, re, shutil, subprocess, sys
+        from pathlib import Path
+
+        github_env = Path(sys.argv[1])
+        trusted = os.environ.get("TRUSTED") == "true"
+        values = {
+            "CUENV_REMOTE_CACHE_UPLOAD": "true" if trusted else "false",
+            "CUENV_CACHE_DIR": os.path.join(
+                os.environ["RUNNER_TEMP"], "cuenv-cache", "trusted" if trusted else "untrusted"
+            ),
+        }
+
+        def endpoint_url(endpoint):
+            if endpoint.startswith("grpcs://"):
+                return "https://" + endpoint[len("grpcs://"):]
+            if endpoint.startswith("grpc://"):
+                return "http://" + endpoint[len("grpc://"):]
+            return endpoint
+
+        def from_bazelrc(path):
+            endpoint = ""
+            found = {}
+            for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if m := re.search(r"--remote_cache=(\S+)", line):
+                    endpoint = m.group(1)
+                if m := re.search(r"--tls_certificate=(\S+)", line):
+                    found["CUENV_REMOTE_CACHE_CA_CERT"] = m.group(1)
+                if m := re.search(r"--tls_client_certificate=(\S+)", line):
+                    found["CUENV_REMOTE_CACHE_CLIENT_CERT"] = m.group(1)
+                if m := re.search(r"--tls_client_key=(\S+)", line):
+                    found["CUENV_REMOTE_CACHE_CLIENT_KEY"] = m.group(1)
+                if m := re.search(r"--credential_helper=[^=\s]+=(\S+)", line):
+                    found["CUENV_REMOTE_CACHE_CREDENTIAL_HELPER"] = m.group(1)
+            if not endpoint:
+                return False
+            values["CUENV_REMOTE_CACHE"] = endpoint_url(endpoint)
+            values["CUENV_REMOTE_CACHE_PROTOCOL"] = "grpc"
+            values.update(found)
+            return True
+
+        configured = False
+        for candidate in (os.environ.get("BAZELRC", ""), "/etc/bazel.bazelrc"):
+            if candidate and Path(candidate).is_file() and from_bazelrc(Path(candidate)):
+                configured = True
+                break
+
+        if not configured and shutil.which("nsc"):
+            try:
+                out = subprocess.run(
+                    ["nsc", "cache", "bazel", "setup", "--disable_build_events", "-o", "json"],
+                    capture_output=True, text=True, timeout=20, check=True,
+                ).stdout
+                data = json.loads(out)
+                endpoint = (data.get("endpoint") or "").strip()
+                if endpoint:
+                    values["CUENV_REMOTE_CACHE"] = endpoint_url(endpoint)
+                    values["CUENV_REMOTE_CACHE_PROTOCOL"] = "grpc"
+                    if data.get("server_ca_cert"):
+                        values["CUENV_REMOTE_CACHE_CA_CERT"] = data["server_ca_cert"]
+                    if data.get("client_cert") and data.get("client_key"):
+                        values["CUENV_REMOTE_CACHE_CLIENT_CERT"] = data["client_cert"]
+                        values["CUENV_REMOTE_CACHE_CLIENT_KEY"] = data["client_key"]
+                    if data.get("credential_helper_domains") and shutil.which("bazel-credential-nsc"):
+                        values["CUENV_REMOTE_CACHE_CREDENTIAL_HELPER"] = shutil.which("bazel-credential-nsc")
+                    configured = True
+            except Exception:
+                pass
+
+        if not configured:
+            values["CUENV_REMOTE_CACHE"] = ""
+
+        with github_env.open("a", encoding="utf-8") as handle:
+            for key, value in values.items():
+                if "\n" in value or "\r" in value:
+                    raise SystemExit(f"Invalid newline in {key}")
+                handle.write(f"{key}={value}\n")
+        PY

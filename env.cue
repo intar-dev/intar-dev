@@ -37,8 +37,20 @@ import (
 	_argv: _steps
 }
 
+// The Namespace Bazel cache. The endpoint is a placeholder: the lanes'
+// setup-remote-cache step finds the runner's cache and sets CUENV_REMOTE_CACHE
+// (empty where there is none). Reading is open to every run; only a merge
+// group uploads, and only a hermetic task can be served or stored.
+#NamespaceRemoteCache: schema.#RemoteCache & {
+	endpoint: "https://bazel.namespace.invalid"
+	protocol: "grpc"
+	upload:   false
+	auth: credentialHelper: "bazel-credential-nsc"
+}
+
 schema.#Project & {
 	name: "intar"
+	cache: remote: #NamespaceRemoteCache
 	let _t = tasks
 	let _checkGenerated = [
 		_t."generate-contracts",

@@ -133,6 +133,19 @@ group, scheduled and dispatched runs are never cancelled.
 Locally, `cuenv task ci-changes` compares the working tree with the merge base
 of `origin/main`.
 
+### Remote cache
+
+Each lane job runs `.github/actions/setup-remote-cache` after cuenv. It finds
+the Namespace Bazel cache the runner provides (`$BAZELRC`, `/etc/bazel.bazelrc`
+or `nsc cache bazel setup`) and sets `CUENV_REMOTE_CACHE*` for the root
+project's `cache: remote` in `env.cue`. A runner without one gets the remote
+cleared, so cuenv uses its local cache. Pull request runs only read, and a
+merge group alone may upload, from a local cache directory of its own. The step
+asks for no `id-token` permission, which `ci.yml` may not grant. cuenv serves
+and stores only hermetic tasks run in a strict sandbox on a locked Nix runtime
+or a runtime image, and none of the root tasks is one yet (they are `#Host`
+tasks), so lanes run at the same speed until some are.
+
 ### Adding a lane
 
 1. Add it to `lanes` in `ci/workflows/lanes.cue`: its path globs, its setup

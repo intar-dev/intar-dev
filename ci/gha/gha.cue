@@ -186,6 +186,12 @@ runners: {
 	uses: "./.github/actions/setup-cuenv"
 }
 
+#SetupRemoteCache: {
+	#Step
+	name: *"Set up the remote cache" | string
+	uses: "./.github/actions/setup-remote-cache"
+}
+
 #SetupRust: {
 	#Step
 	name: *"Set up Rust" | string
