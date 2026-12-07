@@ -80,10 +80,10 @@ export interface SignedCredential extends Credential {
 }
 
 // Every context resolves from the bundle; the Worker never fetches one.
-function documentLoader(extra?: [string, Record<string, unknown>]) {
+function documentLoader(documents: [string, object][] = []) {
   const loader = securityLoader();
   loader.addStatic(OB_CONTEXT_URL, obContext);
-  if (extra) loader.addStatic(extra[0], extra[1]);
+  for (const [url, document] of documents) loader.addStatic(url, document);
   return loader.build() as (url: string) => Promise<unknown>;
 }
 
@@ -141,12 +141,18 @@ export async function signCredential(
 }
 
 /**
- * Verifies a credential against our own key. A credential we did not sign,
- * or whose bytes changed, is false; we only ever issue exactly one proof.
+ * Verifies a credential against our own key, the way an outside verifier
+ * does: the key's controller is the issuer document, which must list the key
+ * under `assertionMethod`. A credential we did not sign, or whose bytes
+ * changed, is false; we only ever issue exactly one proof.
  */
 export async function verifyCredential(
   credential: SignedCredential,
-  key: { verificationMethod: string; publicKeyMultibase: string },
+  key: {
+    verificationMethod: string;
+    publicKeyMultibase: string;
+    issuerDocument: { id: string; assertionMethod: string[] };
+  },
 ): Promise<boolean> {
   const proof = credential.proof;
   if (
@@ -154,26 +160,27 @@ export async function verifyCredential(
     proof.length !== 1 ||
     proof[0]?.type !== "DataIntegrityProof" ||
     proof[0].cryptosuite !== "eddsa-rdfc-2022" ||
-    proof[0].verificationMethod !== key.verificationMethod
+    proof[0].verificationMethod !== key.verificationMethod ||
+    credential.issuer?.id !== key.issuerDocument.id
   ) {
     return false;
   }
-  const controller = credential.issuer.id;
   try {
     const result = await vc.verifyCredential({
       credential: JSON.parse(JSON.stringify(credential)),
       suite: new DataIntegrityProof({ cryptosuite: eddsaRdfc2022 }),
       documentLoader: documentLoader([
-        key.verificationMethod,
-        multikeyDocument({
-          id: key.verificationMethod,
-          controller,
-          publicKeyMultibase: key.publicKeyMultibase,
-        }),
+        [
+          key.verificationMethod,
+          multikeyDocument({
+            id: key.verificationMethod,
+            controller: key.issuerDocument.id,
+            publicKeyMultibase: key.publicKeyMultibase,
+          }),
+        ],
+        [key.issuerDocument.id, key.issuerDocument],
       ]),
-      purpose: new jsigs.purposes.AssertionProofPurpose({
-        controller: { id: controller, assertionMethod: [key.verificationMethod] },
-      }),
+      purpose: new jsigs.purposes.AssertionProofPurpose(),
     });
     return result.verified === true;
   } catch {
@@ -188,9 +195,11 @@ export function bakeBadge(svg: string, credential: SignedCredential): string {
   const open = /<svg[^>]*>/.exec(svg)?.[0];
   if (!open) throw new Error("badge SVG has no <svg> element");
   const json = JSON.stringify(credential).replaceAll("]]>", "]]]]><![CDATA[>");
+  // A function replacement: a string one would expand "$$" or "$&" in the JSON.
   return svg.replace(
     open,
-    `${open.replace(">", ` xmlns:openbadges="${OB_NAMESPACE}">`)}\n<openbadges:credential><![CDATA[${json}]]></openbadges:credential>`,
+    () =>
+      `${open.replace(">", ` xmlns:openbadges="${OB_NAMESPACE}">`)}\n<openbadges:credential><![CDATA[${json}]]></openbadges:credential>`,
   );
 }
 

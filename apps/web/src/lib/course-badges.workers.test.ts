@@ -47,7 +47,7 @@ describe("course badges", () => {
           {
             courseId: "linux",
             title: "Linux <basics> & more",
-            summary: "Repair a Linux box.",
+            summary: "Repair a Linux box; $$ is the shell PID and $& or $\' stay literal.",
             bodyMarkdown: "",
             sequential: true,
             lectures: [lecture("one"), lecture("two")],

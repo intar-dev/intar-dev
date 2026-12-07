@@ -42,6 +42,18 @@ export function issuerProfile(): Profile {
   };
 }
 
+/**
+ * The issuer document served at `issuer.id`. It is the controller of the
+ * signing key, and verifiers accept the proof only if it lists the key.
+ */
+// The DID context defines `assertionMethod` at the top level; the VC context
+// defines it only inside a proof.
+export const ISSUER_DOCUMENT_CONTEXT = [...OB_CONTEXT, "https://www.w3.org/ns/did/v1"];
+
+export function issuerDocument() {
+  return { "@context": ISSUER_DOCUMENT_CONTEXT, ...issuerProfile(), assertionMethod: [badgeUrls.key()] };
+}
+
 /** The signing key; while OPENBADGES_ED25519_SEED is unset, badges answer 503. */
 export async function badgeKey() {
   const seedHex = env.OPENBADGES_ED25519_SEED?.trim();
@@ -52,6 +64,7 @@ export async function badgeKey() {
     seedHex,
     verificationMethod: badgeUrls.key(),
     publicKeyMultibase: await publicKeyMultibase(seedHex),
+    issuerDocument: issuerDocument(),
   };
 }
 

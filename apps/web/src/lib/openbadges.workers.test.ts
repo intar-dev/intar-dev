@@ -47,12 +47,19 @@ describe("open badges in workerd", () => {
     expect(signed.proof).toHaveLength(1);
     expect(signed.proof[0]?.cryptosuite).toBe("eddsa-rdfc-2022");
 
-    const key = { verificationMethod, publicKeyMultibase: await publicKeyMultibase(seedHex) };
+    const key = {
+      verificationMethod,
+      publicKeyMultibase: await publicKeyMultibase(seedHex),
+      issuerDocument: { "@context": [...OB_CONTEXT, "https://www.w3.org/ns/did/v1"], ...issuer, assertionMethod: [verificationMethod] },
+    };
     expect(await verifyCredential(signed, key)).toBe(true);
     expect(await verifyCredential({ ...signed, name: "Forged" }, key)).toBe(false);
     expect(
       await verifyCredential(signed, { ...key, publicKeyMultibase: await publicKeyMultibase("22".repeat(32)) }),
     ).toBe(false);
+
+    // A key its controller does not list is refused.
+    expect(await verifyCredential(signed, { ...key, issuerDocument: { ...key.issuerDocument, assertionMethod: [] } })).toBe(false);
 
     const svg = bakeBadge('<svg xmlns="http://www.w3.org/2000/svg"></svg>', signed);
     expect(extractBadge(svg)).toEqual(signed);
