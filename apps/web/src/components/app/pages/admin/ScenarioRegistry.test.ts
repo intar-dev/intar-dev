@@ -338,8 +338,8 @@ describe("scenario registry grouping", () => {
   });
 
   it("shows one state per scenario", () => {
-    const revision = (rev: string, state: "building" | "failed" | "ready") =>
-      ({ rev, state }) as AdministeredScenario["revisions"][number];
+    const revision = (rev: string, state: "building" | "failed" | "ready", sameAsLive = false) =>
+      ({ rev, state, sameAsLive }) as AdministeredScenario["revisions"][number];
     expect(scenarioState(scenario("p/a")).word).toBe("Live");
     expect(scenarioState(scenario("p/a", { liveRev: null, candidateRev: null })).word).toBe("Not live");
     expect(scenarioState(scenario("p/a", { enabled: false })).word).toBe("Disabled");
@@ -347,5 +347,7 @@ describe("scenario registry grouping", () => {
     expect(scenarioState(scenario("p/a", { candidateRev: "b", revisions: [revision("b", "building")] })).word).toBe("Building");
     expect(scenarioState(scenario("p/a", { candidateRev: "b", revisions: [revision("b", "failed")] })).word).toBe("Failed");
     expect(scenarioState(scenario("p/a", { candidateRev: "b", revisions: [revision("b", "ready")] })).word).toBe("Candidate");
+    // A newer commit's revision of an unchanged lab never moves: it stays Live.
+    expect(scenarioState(scenario("p/a", { candidateRev: "b", revisions: [revision("b", "ready", true)] })).word).toBe("Live");
   });
 });
