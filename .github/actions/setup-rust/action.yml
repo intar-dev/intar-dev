@@ -60,7 +60,7 @@ runs:
         cache: rust
 
     - name: Install cargo-nextest, cargo-zigbuild, and cargo-audit
-      uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2
+      uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
       with:
         tool: cargo-nextest@0.9.152,cargo-zigbuild@0.24.1,cargo-audit@0.23.0
         fallback: none
