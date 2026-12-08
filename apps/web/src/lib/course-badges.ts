@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { and, eq, max } from "drizzle-orm";
+import { and, eq, isNotNull, max } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { agentHosts, courseBadges, courseUnitCompletions, scenarioRuns, user } from "@/db/schema";
 import { appError } from "@/lib/app-error";
@@ -93,33 +93,41 @@ export async function findCourseBadgeId(
 }
 
 /**
- * The lab lectures of a public course the user completed in a run intar can
- * vouch for: one on intar's own servers. A local desktop run, or one on a
- * learner's or an organization's server, reports its own checks, so it counts
- * as progress but never toward a badge. A completion whose run was deleted
- * cannot be proven either.
+ * The lab lectures of a public course the user solved in a run intar can vouch
+ * for: one on intar's own servers, of the scenario the lecture uses now. A
+ * local desktop run, or one on a learner's or an organization's server,
+ * reports its own checks, so it counts as progress but never toward a badge.
+ * This reads the runs, not the completion rows: a lecture's first completion
+ * is kept forever, so a lab first done locally can still earn the badge by a
+ * later run on intar's servers.
  */
 async function verifiedLabLectureIds(
   db: DrizzleD1Database,
   userId: string,
   courseId: string,
-): Promise<string[]> {
+  labs: { lectureId: string; scenarioId: string | null }[],
+): Promise<Set<string>> {
   const rows = await db
-    .select({ lectureId: courseUnitCompletions.lectureId })
-    .from(courseUnitCompletions)
-    .innerJoin(scenarioRuns, eq(scenarioRuns.runId, courseUnitCompletions.sourceRunId))
+    .selectDistinct({ lectureId: scenarioRuns.lectureId, scenarioId: scenarioRuns.scenarioId })
+    .from(scenarioRuns)
     .innerJoin(agentHosts, eq(agentHosts.id, scenarioRuns.hostId))
     .where(
       and(
-        eq(courseUnitCompletions.userId, userId),
-        eq(courseUnitCompletions.scopeKey, PUBLIC_COURSE_CATALOG_SCOPE),
-        eq(courseUnitCompletions.courseId, courseId),
         eq(scenarioRuns.userId, userId),
+        eq(scenarioRuns.courseScopeKey, PUBLIC_COURSE_CATALOG_SCOPE),
+        eq(scenarioRuns.courseId, courseId),
+        eq(scenarioRuns.state, "completed"),
+        isNotNull(scenarioRuns.solvedAt),
         eq(scenarioRuns.runtime, "platform"),
         eq(agentHosts.scope, "platform"),
       ),
     );
-  return rows.map((row) => row.lectureId);
+  const solved = new Set(rows.map((row) => `${row.lectureId}\n${row.scenarioId}`));
+  return new Set(
+    labs
+      .filter((lab) => solved.has(`${lab.lectureId}\n${lab.scenarioId}`))
+      .map((lab) => lab.lectureId),
+  );
 }
 
 /**
@@ -149,7 +157,7 @@ export async function claimCourseBadge(input: {
   }
   const labs = course.lectures.filter((lecture) => lecture.scenarioId !== null);
   if (labs.length > 0) {
-    const verified = new Set(await verifiedLabLectureIds(db, userId, courseId));
+    const verified = await verifiedLabLectureIds(db, userId, courseId, labs);
     if (labs.some((lab) => !verified.has(lab.lectureId))) {
       throw appError(
         409,

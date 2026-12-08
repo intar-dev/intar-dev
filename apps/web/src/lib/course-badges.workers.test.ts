@@ -105,8 +105,10 @@ describe("course badges", () => {
   });
 
   // A local or self-hosted run reports its own checks, so its lab completion
-  // is progress, never a badge: only a run on intar's servers counts.
-  it("issues a badge for a lab only when an intar-hosted run completed it", async () => {
+  // is progress, never a badge: only a solved run on intar's servers of the
+  // lecture's current scenario counts, even after the lab was first completed
+  // elsewhere (the first completion row is kept forever).
+  it("issues a badge for a lab only when an intar-hosted run solved it", async () => {
     const db = drizzle(env.DB);
     await seedReadyPlatformHost("platform-host", []);
     await env.DB.prepare(
@@ -114,29 +116,37 @@ describe("course badges", () => {
           connected, created_at, updated_at)
         VALUES ('own-host', ?1, 'own', 'personal', 'agent', 1, 1, 0, 1, 1, 1)`,
     ).bind(userId).run();
-    const completeLab = async (runId: string, hostId: string, runtime: "platform" | "local") => {
+    const runLab = async (
+      runId: string,
+      hostId: string,
+      runtime: "platform" | "local",
+      { scenarioId = "intar/lab", solvedAt = 1_000 as number | null } = {},
+    ) => {
       await db.insert(scenarioRuns).values({
-        runId, userId, organizationId: null, hostId, runtime, scenarioId: "intar/lab", scenarioName: "lab",
+        runId, userId, organizationId: null, hostId, runtime, scenarioId, scenarioName: "lab",
         courseScopeKey: "public", courseId: "labs", courseTitle: "Labs", lectureId: "lab", lectureTitle: "lab",
         lectureSummary: "", lectureBodyMarkdown: "", lectureOrdinal: 2, lectureCount: 2, title: "lab", tagline: "",
         briefingMarkdown: "", objectivesJson: "[]", difficulty: "easy", estimatedMinutes: 5, tagsJson: [], hintsJson: [],
         solutionMarkdown: "", revealedHintsJson: [], solutionAssisted: false, vmCount: 1, state: "completed",
-        stateRank: 1, activeKey: null, stateJson: "{}", solvedAt: 1_000, completedAt: 1_000, createdAt: 1, updatedAt: 1,
+        stateRank: 1, activeKey: null, stateJson: "{}", solvedAt, completedAt: 1_000, createdAt: 1, updatedAt: 1,
       });
-      await db.delete(courseUnitCompletions);
-      await db.insert(courseUnitCompletions).values([
-        { userId, scopeKey: "public", courseId: "labs", lectureId: "theory", completedAt: 1_000 },
-        { userId, scopeKey: "public", courseId: "labs", lectureId: "lab", sourceRunId: runId, completedAt: 1_000 },
-      ]);
     };
+    await runLab("local-run", "platform-host", "local");
+    await db.insert(courseUnitCompletions).values([
+      { userId, scopeKey: "public", courseId: "labs", lectureId: "theory", completedAt: 1_000 },
+      { userId, scopeKey: "public", courseId: "labs", lectureId: "lab", sourceRunId: "local-run", completedAt: 1_000 },
+    ]);
     const claim = () => claimCourseBadge({ db, userId, courseId: "labs" });
     const unverified = { status: 409, code: "course_labs_unverified" };
 
-    await completeLab("local-run", "platform-host", "local");
     await expect(claim()).rejects.toMatchObject(unverified);
-    await completeLab("own-host-run", "own-host", "platform");
+    await runLab("own-host-run", "own-host", "platform");
     await expect(claim()).rejects.toMatchObject(unverified);
-    await completeLab("intar-run", "platform-host", "platform");
+    await runLab("old-scenario-run", "platform-host", "platform", { scenarioId: "intar/old-lab" });
+    await expect(claim()).rejects.toMatchObject(unverified);
+    await runLab("unsolved-run", "platform-host", "platform", { solvedAt: null });
+    await expect(claim()).rejects.toMatchObject(unverified);
+    await runLab("intar-run", "platform-host", "platform");
     await expect(claim()).resolves.toEqual(expect.any(String));
   });
 });
