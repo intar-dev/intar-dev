@@ -972,39 +972,52 @@ async fn usage(app: &App, name: &str, request: &Request) -> Result<Response> {
     if !app.allows(&request.claims, name, "roots", None).await? {
         return Ok(denied());
     }
-    let sizes: std::collections::HashMap<String, u64> = app
-        .store
-        .list("oci/sha256/")
-        .await?
+    let manifests_prefix = format!("repositories/{name}/_manifests/sha256/");
+    let roots_key = roots_key(name);
+    let (blobs, manifests, roots) = tokio::try_join!(
+        app.store.list_hex("oci/sha256/"),
+        app.store.list_hex(&manifests_prefix),
+        app.store.get_bytes(&roots_key),
+    )?;
+    let sizes: std::collections::HashMap<String, u64> = blobs
         .into_iter()
         .filter_map(|object| {
             let hex = object.key.strip_prefix("oci/sha256/")?;
             Some((format!("sha256:{hex}"), object.size))
         })
         .collect();
-    let manifests: std::collections::HashSet<String> = app
-        .store
-        .list(&format!("repositories/{name}/_manifests/sha256/"))
-        .await?
+    let manifests: std::collections::HashSet<String> = manifests
         .into_iter()
         .filter_map(|object| Some(format!("sha256:{}", object.key.rsplit_once('/')?.1)))
         .collect();
-    let roots: Roots = match app.store.get_bytes(&roots_key(name)).await? {
+    let roots: Roots = match roots {
         Some(bytes) => serde_json::from_slice(&bytes).context("a stored root set")?,
         None => Roots::default(),
     };
-    let mut images = serde_json::Map::new();
-    for root in roots.digests {
-        // A root that is no stored manifest here has no image to size.
-        if !manifests.contains(&root) || !sizes.contains_key(&root) {
-            continue;
+    // A root that is no stored manifest here has no image to size.
+    let sized: Vec<(String, u64)> = stream::iter(
+        roots
+            .digests
+            .into_iter()
+            .filter(|root| manifests.contains(root) && sizes.contains_key(root)),
+    )
+    .map(|root| {
+        let sizes = &sizes;
+        async move {
+            let bytes: u64 = std::iter::once(&root)
+                .chain(app.references(&root).await?.iter())
+                .filter_map(|digest| sizes.get(digest))
+                .sum();
+            anyhow::Ok((root, bytes))
         }
-        let bytes: u64 = std::iter::once(&root)
-            .chain(app.references(&root).await?.iter())
-            .filter_map(|digest| sizes.get(digest))
-            .sum();
-        images.insert(root, json!(bytes));
-    }
+    })
+    .buffer_unordered(16)
+    .try_collect()
+    .await?;
+    let images: serde_json::Map<String, Value> = sized
+        .into_iter()
+        .map(|(root, bytes)| (root, json!(bytes)))
+        .collect();
     Ok(json_response(
         StatusCode::OK,
         &json!({ "stored": sizes.values().sum::<u64>(), "images": images }),
