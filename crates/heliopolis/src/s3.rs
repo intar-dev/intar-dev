@@ -218,6 +218,20 @@ impl Store {
         Ok(())
     }
 
+    /// [`Self::list`] for a prefix whose keys go on with a hex digest, its 16
+    /// first digits listed at once: a LIST page holds 1000 keys, and walking
+    /// tens of thousands of blobs page by page took minutes on a slow bucket.
+    /// Keys in key order; a key under `prefix` that is not hex is not listed.
+    pub async fn list_hex(&self, prefix: &str) -> Result<Vec<Listed>> {
+        let shards = futures_util::future::try_join_all(
+            "0123456789abcdef"
+                .chars()
+                .map(|digit| async move { self.list(&format!("{prefix}{digit}")).await }),
+        )
+        .await?;
+        Ok(shards.into_iter().flatten().collect())
+    }
+
     /// Every key under `prefix`, in key order.
     pub async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
         let mut listed = Vec::new();

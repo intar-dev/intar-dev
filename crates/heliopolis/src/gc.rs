@@ -167,7 +167,7 @@ async fn plan(app: &App) -> Result<GcReport> {
         kept_everywhere.extend(kept);
     }
 
-    for object in app.store.list("oci/sha256/").await? {
+    for object in app.store.list_hex("oci/sha256/").await? {
         let Some(hex) = object.key.strip_prefix("oci/sha256/") else {
             continue;
         };
