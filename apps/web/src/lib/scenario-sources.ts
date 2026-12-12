@@ -59,7 +59,6 @@ import { imageKeptSql, KEPT_REVISIONS_CTE, keptBuildKeysCte } from "@/lib/kept-r
 import {
   PIPELINE_OPEN_SESSIONS_PER_SCOPE,
   PIPELINE_SESSION_WINDOW_MS,
-  PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW,
   pipelineScopeLimits,
 } from "@/lib/pipeline-upload-sessions";
 import { tryWakeHostRuntimeViaNamespace } from "@/lib/host-runtime-wake-client";
@@ -406,7 +405,7 @@ async function scenarioSourceUsage(scopeKey: string): Promise<ScenarioSourceUsag
   const rows = images?.results ?? [];
   return {
     openSessions: { used: Number(counted.open ?? 0), limit: PIPELINE_OPEN_SESSIONS_PER_SCOPE },
-    sessions: { used: Number(counted.opened ?? 0), limit: PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW },
+    sessions: { used: Number(counted.opened ?? 0), limit: limits.windowSessions },
     uploadedBytes: { used: Number(counted.bytes ?? 0), limit: limits.windowBytes },
     countedBytes: {
       used: rows.reduce((sum, row) => sum + (row.counted ? Number(row.size_bytes) : 0), 0),

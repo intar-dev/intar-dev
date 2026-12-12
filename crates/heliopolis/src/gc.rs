@@ -32,6 +32,7 @@ pub async fn collect(app: &App) -> Result<GcReport> {
     let _gc = app.gc_lock.write().await;
     let mut report = plan(app).await?;
     if app.settings.gc_delete {
+        app.store.check().await?;
         delete_all(app, &report.links).await?;
         delete_all(app, &report.blobs).await?;
         report.deleted = true;
@@ -57,11 +58,9 @@ async fn delete_all(app: &App, keys: &[String]) -> Result<()> {
 
 /// What a pass would delete. Any error stops it before a delete.
 async fn plan(app: &App) -> Result<GcReport> {
+    app.store.check().await?;
     let now = OffsetDateTime::now_utc();
-    let young = |modified: Option<OffsetDateTime>| {
-        // Without a modification time an object counts as young.
-        modified.is_none_or(|modified| now - modified < app.settings.gc_grace)
-    };
+    let young = |modified: OffsetDateTime| now - modified < app.settings.gc_grace;
     let mut repositories: BTreeMap<String, Repository> = BTreeMap::new();
     for object in app.store.list("repositories/").await? {
         let Some((name, tail)) = object
@@ -167,7 +166,7 @@ async fn plan(app: &App) -> Result<GcReport> {
         kept_everywhere.extend(kept);
     }
 
-    for object in app.store.list_hex("oci/sha256/").await? {
+    for object in app.store.list("oci/sha256/").await? {
         let Some(hex) = object.key.strip_prefix("oci/sha256/") else {
             continue;
         };

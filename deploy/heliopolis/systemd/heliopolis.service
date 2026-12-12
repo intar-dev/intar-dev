@@ -1,13 +1,15 @@
 [Unit]
 Description=Heliopolis OCI registry
-After=network-online.target
+After=network-online.target mnt-heliopolis.mount
 Wants=network-online.target
+BindsTo=mnt-heliopolis.mount
 
 [Service]
 Type=simple
 User=heliopolis
 Group=heliopolis
 EnvironmentFile=/etc/heliopolis/heliopolis.env
+ExecStartPre=/usr/bin/findmnt --noheadings --output TARGET --mountpoint /mnt/heliopolis --types cifs
 ExecStart=/usr/local/bin/heliopolis
 Restart=on-failure
 RestartSec=2
@@ -20,6 +22,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
+ReadWritePaths=/mnt/heliopolis/registry
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

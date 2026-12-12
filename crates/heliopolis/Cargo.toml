@@ -14,14 +14,13 @@ clap = { workspace = true, features = ["env"] }
 futures-util.workspace = true
 jsonwebtoken.workspace = true
 regex.workspace = true
-reqwest = { workspace = true, features = ["rustls-no-provider", "stream"] }
+data-encoding = "=2.11.1"
+tempfile.workspace = true
 rustls = { workspace = true, features = ["ring", "std"] }
 # The HTTPS server; rustls-acme's acceptor plugs into it.
 axum-server = { version = "=0.8.0", default-features = false }
 # Let's Encrypt certificates over TLS-ALPN-01, served by axum-server.
 rustls-acme = { version = "=0.15.4", default-features = false, features = ["ring", "tls12", "webpki-roots", "axum"] }
-# Sans-IO SigV4 signing; the requests go out through reqwest.
-rusty-s3 = { version = "=0.12.0", default-features = false, features = ["rustcrypto", "full"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -33,13 +32,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-# An in-process S3 for the integration tests.
-hyper = { workspace = true, features = ["server"] }
-hyper-util.workspace = true
-reqwest = { workspace = true, features = ["json"] }
-s3s = "=0.17.0"
-s3s-fs = "=0.17.0"
-tempfile.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 
 [lints]
 workspace = true

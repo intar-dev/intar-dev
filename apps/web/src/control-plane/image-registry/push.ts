@@ -447,6 +447,31 @@ async function readResultDigest(request: Request): Promise<string | Response> {
     : invalid("the result is {\"image_digest\":\"sha256:<hex>\"}");
 }
 
+/** Count only kept images, excluding the rows this image or cluster replaces.
+ * Concurrent results can both pass this check before either writes its rows. */
+async function checkStorage(
+  db: D1Database, sessionId: string, architecture: string, keysJson: string, requestedBytes: number,
+): Promise<Response | null> {
+  const used = await db.prepare(
+    `WITH ${KEPT_REVISIONS_CTE},
+          ${keptBuildKeysCte("(SELECT scope_key FROM pipeline_upload_sessions WHERE id = ?1)")}
+     SELECT session.scope_key AS scope_key,
+            (SELECT COALESCE(SUM(image.size_bytes), 0) FROM scope_machine_images image
+              WHERE image.scope_key = session.scope_key
+                AND NOT (image.architecture = ?2 AND image.build_key IN (SELECT value FROM json_each(?3)))
+                AND ${imageKeptSql("image")}) AS bytes
+       FROM pipeline_upload_sessions session WHERE session.id = ?1`,
+  ).bind(sessionId, architecture, keysJson).first<{ scope_key: string; bytes: number }>();
+  // A session that is gone records nothing in the subsequent batch.
+  if (!used) return null;
+  const limit = pipelineScopeLimits(used.scope_key).storageBytes;
+  if (used.bytes + requestedBytes <= limit) return null;
+  return jsonResponse({
+    error: "this source's images are over the storage it may use", code: "scope_storage_exceeded",
+    used_bytes: used.bytes, requested_bytes: requestedBytes, limit_bytes: limit,
+  }, 409);
+}
+
 /**
  * Records a pipeline's image as its scope's image of one build key and
  * architecture (#441). The key must be one of the session's own bundle, and
@@ -508,26 +533,8 @@ async function recordPipelineImage(
     new Map([manifest.config, ...manifest.layers].map((descriptor) => [descriptor.digest, descriptor.size])),
   );
 
-  // Rows no kept revision names are left out: nothing reads them, and until
-  // the sweep runs in enforce mode nothing removes them.
-  // ponytail: read before the insert, so results recorded at once can pass it
-  // together; put it into the insert if a scope ever gets near its quota.
-  const used = await env.DB.prepare(
-    `WITH ${KEPT_REVISIONS_CTE},
-          ${keptBuildKeysCte("(SELECT scope_key FROM pipeline_upload_sessions WHERE id = ?1)")}
-     SELECT session.scope_key AS scope_key,
-            (SELECT COALESCE(SUM(image.size_bytes), 0) FROM scope_machine_images image
-              WHERE image.scope_key = session.scope_key
-                AND NOT (image.build_key = ?2 AND image.architecture = ?3)
-                AND ${imageKeptSql("image")}) AS bytes
-       FROM pipeline_upload_sessions session WHERE session.id = ?1`,
-  ).bind(sessionId, buildKey, architecture).first<{ scope_key: string; bytes: number }>();
-  // A session that is gone records nothing below, whatever it is allowed.
-  if (used && used.bytes + sizeBytes > pipelineScopeLimits(used.scope_key).storageBytes) {
-    return jsonResponse({
-      error: "this source's images are over the storage it may use", code: "scope_storage_exceeded",
-    }, 409);
-  }
+  const refusal = await checkStorage(env.DB, sessionId, architecture, JSON.stringify([buildKey]), sizeBytes);
+  if (refusal) return refusal;
 
   const now = Date.now();
   const live = liveWriterSql("?1", "?2");
@@ -675,25 +682,9 @@ export async function handleClusterResult(
     entries.push({ build_key: buildKey, image_digest: imageDigest, size_bytes: imageBytes(sizes) });
   }
 
-  // The whole set counts against the scope's storage, in place of what the
-  // set's keys hold now.
-  // ponytail: read before the batch, as for a single key.
-  const used = await env.DB.prepare(
-    `WITH ${KEPT_REVISIONS_CTE},
-          ${keptBuildKeysCte("(SELECT scope_key FROM pipeline_upload_sessions WHERE id = ?1)")}
-     SELECT session.scope_key AS scope_key,
-            (SELECT COALESCE(SUM(image.size_bytes), 0) FROM scope_machine_images image
-              WHERE image.scope_key = session.scope_key
-                AND NOT (image.architecture = ?2 AND image.build_key IN (SELECT value FROM json_each(?3)))
-                AND ${imageKeptSql("image")}) AS bytes
-       FROM pipeline_upload_sessions session WHERE session.id = ?1`,
-  ).bind(sessionId, architecture, keysJson).first<{ scope_key: string; bytes: number }>();
   const setBytes = entries.reduce((sum, entry) => sum + entry.size_bytes, 0);
-  if (used && used.bytes + setBytes > pipelineScopeLimits(used.scope_key).storageBytes) {
-    return jsonResponse({
-      error: "this source's images are over the storage it may use", code: "scope_storage_exceeded",
-    }, 409);
-  }
+  const refusal = await checkStorage(env.DB, sessionId, architecture, keysJson, setBytes);
+  if (refusal) return refusal;
 
   const now = Date.now();
   const live = liveWriterSql("?1", "?2");
