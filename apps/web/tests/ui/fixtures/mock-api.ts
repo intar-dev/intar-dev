@@ -550,6 +550,8 @@ async function requestBody(route: Route): Promise<Record<string, unknown>> {
 }
 
 export function createMockApiServer(initial: MockApiState): MockApiServer {
+  // Claimed course badges: course id to badge id.
+  const courseBadges = new Map<string, string>();
   const server: MockApiServer = {
     state: initial,
     unhandled: [],
@@ -914,6 +916,35 @@ export function createMockApiServer(initial: MockApiState): MockApiServer {
             server.state.resourceCapacity,
           ),
         );
+        return;
+      }
+      const courseBadge = /^\/api\/courses\/([^/]+)\/badge$/.exec(pathname);
+      if (courseBadge?.[1] && (method === "GET" || method === "POST")) {
+        const courseId = decodeURIComponent(courseBadge[1]);
+        if (method === "POST") courseBadges.set(courseId, `badge-${courseId}`);
+        await json(route, { badgeId: courseBadges.get(courseId) ?? null });
+        return;
+      }
+      if (/^\/api\/public\/badges\/[^/]+\/image$/.test(pathname) && method === "GET") {
+        await route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="#c74700"/></svg>',
+        });
+        return;
+      }
+      const publicBadge = /^\/api\/public\/badges\/([^/]+)\/verify$/.exec(pathname);
+      if (publicBadge?.[1] && method === "GET") {
+        const badgeId = decodeURIComponent(publicBadge[1]);
+        await json(route, {
+          badgeId,
+          courseId: "network-basics",
+          courseTitle: "Network basics",
+          issuedAt: FIXED_NOW,
+          recipientName: "Ada Learner",
+          verified: true,
+          credentialUrl: `/api/public/badges/${badgeId}`,
+          imageUrl: `/api/public/badges/${badgeId}/image`,
+        });
         return;
       }
       const publicCourseLectureComplete = courseLecturePath(

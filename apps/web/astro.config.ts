@@ -38,6 +38,11 @@ export default defineConfig({
   session: false,
 
   vite: {
+    resolve: {
+      // jsonld's Node entry pulls in undici, which workerd cannot load
+      // (src/lib/openbadges.ts signs badges with it).
+      alias: [{ find: /^jsonld$/, replacement: "jsonld/dist/jsonld.esm.min.js" }],
+    },
     define: {
       "import.meta.env.PUBLIC_RELEASE_VERSION": JSON.stringify(process.env.GITHUB_SHA ?? "development"),
     },

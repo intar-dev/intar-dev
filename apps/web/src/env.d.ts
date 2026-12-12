@@ -35,6 +35,11 @@ declare global {
        */
       HELIOPOLIS_TOKEN_KEY?: string;
       /**
+       * The 32-byte Ed25519 seed, as 64 hex characters, that signs Open Badges
+       * (`openssl rand -hex 32`). While it is unset, badge claims answer 503.
+       */
+      OPENBADGES_ED25519_SEED?: string;
+      /**
        * Heliopolis's base URL. Set together with HELIOPOLIS_TOKEN_KEY, it
        * moves image pushes there: the blob routes answer 410, a manifest PUT
        * registers a manifest Heliopolis holds, and push reads come from it.

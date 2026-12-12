@@ -61,6 +61,7 @@ import {
   pollingIntervalUnlessAccessError,
   retryHttpResponseError,
 } from "@/components/app/lib/http-response-error";
+import { CourseBadgeAction } from "./CourseBadgeAction";
 import { ResourceCapacity } from "./ResourceCapacity";
 import { CourseLink, LectureLink } from "./course-links";
 import { LectureScenarioLabel } from "./LectureScenarioLabel";
@@ -595,6 +596,13 @@ function CourseDetail({
           title={course.title}
           reading
           summary={course.summary}
+          actions={
+            course.organizationId === null &&
+            course.lectures.length > 0 &&
+            complete === course.lectures.length ? (
+              <CourseBadgeAction courseId={course.courseId} />
+            ) : undefined
+          }
           meta={
             <MetaLine
               items={[
