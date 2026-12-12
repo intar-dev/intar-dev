@@ -84,7 +84,7 @@ rusqlite = { version = "=0.44.0", features = ["bundled"] }
 # ring keeps one crypto library in the binaries that use rustls with ring, and
 # skips building aws-lc-sys. russh takes only AES-GCM and ChaCha20-Poly1305
 # from it; ML-KEM key exchange comes from the pure-Rust ml-kem crate either way.
-russh = { version = "=0.66.1", default-features = false, features = ["cipher-aes-gcm", "flate2", "kex-ecdh", "kex-mlkem", "key-rsa", "ring"] }
+russh = { version = "=0.66.1", default-features = false, features = ["cipher-aes-gcm", "flate2", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "ring"] }
 schemars = { version = "=1.2.3", features = ["derive"] }
 sd-notify = "=0.5.0"
 serde = { version = "=1.0.230", features = ["derive"] }
