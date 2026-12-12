@@ -39,7 +39,6 @@ import {
   PIPELINE_ORGANIZATION_LIMITS,
   PIPELINE_PLATFORM_LIMITS,
   PIPELINE_SESSION_MAX_BYTES,
-  PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW,
 } from "@/lib/pipeline-upload-sessions";
 import { ingestSourceBundle } from "@/lib/scenario-bundles";
 import { sourceCompileDigest } from "@/lib/scenario-contract/source-bundle";
@@ -227,6 +226,16 @@ async function pushImage(bearer: string, keyHex: string, input: { architecture?:
 
 const bytesPut = async () =>
   (await db().select({ bytesPut: pipelineUploadSessions.bytesPut }).from(pipelineUploadSessions))[0]?.bytesPut;
+
+async function seedClosedSessions(scope: string, count: number) {
+  await env.DB.prepare(
+    `INSERT INTO pipeline_upload_sessions
+       (id, token_hash, scope_key, github_repository_id, github_repository, ref, sha, rev, run_id, run_attempt,
+        runner_environment, job_workflow_sha, created_at, expires_at, closed_at)
+     SELECT 'old-' || key, 'hash-' || key, ?1, ?2, 'intar/scenarios', 'refs/heads/main', ?3, ?4, '1', 1,
+            'github-hosted', ?5, ?6, ?6 + 1, ?6 + 1 FROM json_each(?7)`,
+  ).bind(scope, REPO, SHA, REV, WORKFLOW_SHA, Date.now() - 60_000, JSON.stringify(Array(count).fill(0))).run();
+}
 
 describe("opening a pipeline upload session", () => {
   it("opens for the default branch and keeps only the token's hash", async () => {
@@ -420,15 +429,7 @@ describe("opening a pipeline upload session", () => {
   it("limits the sessions a scope opens in a day", async () => {
     await seedBundle();
     const now = Date.now();
-    const closed = (index: number, createdAt: number) => ({
-      id: `old-${index}`, tokenHash: `hash-${index}`, scopeKey: SCOPE, githubRepositoryId: REPO,
-      githubRepository: "intar/scenarios", ref: "refs/heads/main", sha: SHA, rev: REV, runId: "1", runAttempt: 1,
-      runnerEnvironment: "github-hosted", jobWorkflowSha: WORKFLOW_SHA, createdAt, expiresAt: createdAt + 1, closedAt: createdAt + 1,
-    });
-    const rows = Array.from({ length: PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW }, (_, index) => closed(index, now - 60_000));
-    for (let start = 0; start < rows.length; start += 5) {
-      await db().insert(pipelineUploadSessions).values(rows.slice(start, start + 5));
-    }
+    await seedClosedSessions(SCOPE, PIPELINE_PLATFORM_LIMITS.windowSessions);
     await refusal(await open(), 429, "pipeline_session_limit");
 
     // One of them falls out of the window.
@@ -1075,8 +1076,13 @@ describe("a pipeline recording its image", () => {
     // Neither an image no kept revision names nor another scope's counts.
     await held(`sha256:${FOREIGN_HEX}`, SCOPE, PIPELINE_PLATFORM_LIMITS.storageBytes);
     await held(kept, "organization:acme", PIPELINE_PLATFORM_LIMITS.storageBytes);
-    await held(kept, SCOPE, PIPELINE_PLATFORM_LIMITS.storageBytes - size + 1);
-    await refusal(await record(token, image.digest), 409, "scope_storage_exceeded");
+    const used = PIPELINE_PLATFORM_LIMITS.storageBytes - size + 1;
+    await held(kept, SCOPE, used);
+    const rejected = await record(token, image.digest);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({
+      code: "scope_storage_exceeded", used_bytes: used, requested_bytes: size, limit_bytes: PIPELINE_PLATFORM_LIMITS.storageBytes,
+    });
 
     await db().update(scopeMachineImages).set({ sizeBytes: PIPELINE_PLATFORM_LIMITS.storageBytes - size })
       .where(and(eq(scopeMachineImages.buildKey, kept), eq(scopeMachineImages.scopeKey, SCOPE)));
@@ -1225,8 +1231,19 @@ describe("a pipeline recording a cluster", () => {
       githubRepository: "intar/scenarios", sha: SHA, runId: "1", runAttempt: 1, runnerEnvironment: "github-hosted",
       jobWorkflowSha: WORKFLOW_SHA,
     });
-    await refusal(await record(token, images), 409, "scope_storage_exceeded");
+    const rejected = await record(token, images);
+    expect(rejected.status).toBe(409);
+    const error = await rejected.json() as { requested_bytes: number };
+    expect(error).toMatchObject({
+      code: "scope_storage_exceeded", used_bytes: PIPELINE_PLATFORM_LIMITS.storageBytes - 10,
+      requested_bytes: expect.any(Number), limit_bytes: PIPELINE_PLATFORM_LIMITS.storageBytes,
+    });
     expect(Object.keys(await recorded())).toEqual([`sha256:${PLAIN_HEX}`]);
+
+    await db().update(scopeMachineImages).set({ sizeBytes: PIPELINE_PLATFORM_LIMITS.storageBytes - error.requested_bytes });
+    expect((await record(token, images)).status).toBe(201);
+    const rows = await db().select().from(scopeMachineImages);
+    expect(rows.reduce((sum, row) => sum + row.sizeBytes, 0)).toBe(PIPELINE_PLATFORM_LIMITS.storageBytes);
   });
 });
 
@@ -1467,7 +1484,7 @@ describe("an organization's own pipeline", () => {
     const { usage } = await scenarioSourceCard(scenarioSourceScope(ORG), undefined, "scope");
     expect(usage).toMatchObject({
       openSessions: { used: 2, limit: PIPELINE_OPEN_SESSIONS_PER_SCOPE },
-      sessions: { used: 2, limit: PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW },
+      sessions: { used: 2, limit: 200 },
       uploadedBytes: { used: windowBytes - 1, limit: windowBytes },
       countedBytes: { used: storageBytes, limit: storageBytes },
       imageCount: 3,
@@ -1480,10 +1497,15 @@ describe("an organization's own pipeline", () => {
     expect((await scenarioSourceCard(scenarioSourceScope(ORG))).usage).toBeUndefined();
     // The platform's scope has the platform's limits.
     expect((await scenarioSourceCard(scenarioSourceScope(null), undefined, "platform")).usage).toMatchObject({
-      uploadedBytes: { used: 0, limit: PIPELINE_PLATFORM_LIMITS.windowBytes },
-      countedBytes: { used: 0, limit: PIPELINE_PLATFORM_LIMITS.storageBytes },
+      sessions: { used: 0, limit: 1_000 },
+      uploadedBytes: { used: 0, limit: 1_400 * 1024 ** 3 },
+      countedBytes: { used: 0, limit: 700 * 1024 ** 3 },
       imageCount: 0,
     });
+
+    await seedClosedSessions(ORG_SCOPE, 197);
+    expect((await open({ rev, claims: orgClaims })).status).toBe(201);
+    await refusal(await open({ rev, claims: orgClaims }), 429, "pipeline_session_limit");
   });
 
   it("serves only its own scope: the platform's revision of the same build key stays without an image", async () => {

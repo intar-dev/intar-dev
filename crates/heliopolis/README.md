@@ -1,7 +1,7 @@
 # Heliopolis
 
 Heliopolis is Intar's OCI registry for machine images. It stores their blobs
-and manifests in an S3 bucket, serves the OCI Distribution API, and replaces
+and manifests on a mounted filesystem, serves the OCI Distribution API, and replaces
 R2 for machine images behind the Worker's `/v2` and `/registry/v1` routes.
 Kino artifacts and VM specs stay in R2 and on those routes as they are.
 
@@ -12,13 +12,13 @@ Every host and every pipeline finds its images here.
 ## Boundary
 
 Heliopolis never reads Cloudflare: no D1, no R2, no Worker API. Everything it
-decides comes from the request, the signed token, and its own S3 bucket.
+decides comes from the request, the signed token, and its registry directory.
 
 | Heliopolis | The Worker (token issuer) |
 | --- | --- |
 | OCI Distribution API: pull, push, tags, deletes | Decides who may read or write which digests (D1 grants) |
 | Verifies the token's signature, lifetime and grants | Signs short-lived tokens that carry those grants |
-| Stores bytes in S3, checks every digest | Pipeline sessions, budgets, build results, catalog |
+| Stores files and checks every digest | Pipeline sessions, budgets, build results, catalog |
 | Enforces a session's byte budget named in the token | Computes the root set from D1 and writes it to Heliopolis |
 | Garbage-collects whatever no root needs | Keeps Kino artifacts and specs in R2 |
 
@@ -73,7 +73,7 @@ A blob is *in* a repository once it was uploaded there with its body, or
 mounted from a repository the token may pull. A manifest `PUT` accepts only
 descriptors in its own repository. In the shared `machines` repository, that
 means a pusher who knows a digest can reference a layer another scope
-uploaded, as it can today (the Worker checks the bucket globally). Repositories
+uploaded, as it can today. Repositories
 per scope would close that, but every client would then need each image's
 scope, which the desired state does not carry. That is the upgrade path if
 the hole matters.
@@ -103,20 +103,21 @@ The referrers API is not implemented, and neither are blob mounts without
 
 ## Storage
 
-One bucket, addressed path-style with SigV4, so any S3 provider works:
+Set `HELIOPOLIS_STORAGE_DIR` to the registry directory. The production host mounts a Hetzner Storage Box with encrypted SMB 3. See the [host setup](../../deploy/heliopolis/README.md) for directory initialization and rollback.
 
 ```text
 oci/sha256/<hex>                                  blob or manifest bytes (same keys as the R2 bucket)
 repositories/<name>/_layers/sha256/<hex>          the blob is in <name>; empty
 repositories/<name>/_manifests/sha256/<hex>       the manifest is in <name>; holds its media type
-repositories/<name>/_tags/<tag>                   holds the digest
+repositories/<name>/_tags/<base32 tag>                   holds the digest
 repositories/<name>/_roots                        the root set: JSON, written whole
 ```
 
-The blob keys are the R2 bucket's own, so moving the bytes is a single
-copy of the machine images' objects, listed from D1's `registry_manifests`
-and `registry_manifest_blobs`, which also rebuild the links. A manifest that nothing records is not linked; the dry run
-lists those apart.
+Tags use lowercase unpadded Base32 so case and trailing dots survive SMB.
+The registry checks the `.heliopolis` marker and both storage trees at
+startup and before collection. It writes temporary files at the root of
+the share's registry directory, synchronizes them and renames them into
+place. Startup removes abandoned files with the `.heliopolis-stage-` prefix.
 
 An upload is spooled to the server's state directory. On the final `PUT`,
 Heliopolis hashes it, compares the digest, and only then writes
@@ -161,7 +162,7 @@ It fails closed:
 
 - A repository without a root set is never collected.
 - A repository whose root set is older than `roots_max_age` (12 h) is skipped and logged, so a stalled Worker sweep deletes nothing.
-- An S3 error, or a root whose manifest is unreadable, stops the pass before its first delete.
+- A storage error, or a root whose manifest is unreadable, stops the pass before its first delete.
 
 `gc_mode` is `report` by default: the pass only logs what it would delete. It
 becomes `delete` after a report has been compared with the Worker's sweep.
@@ -171,27 +172,22 @@ A manifest pushed but never recorded is no root, so it goes away after
 
 ## Limits and choices
 
-- Heliopolis runs as one instance: uploads spool on local disk and the GC lock is in-process. Scaling out needs S3 multipart uploads and a lock shared through the bucket. A GC pass blocks pushes while it runs.
-- The spool is capped at `max_spool_bytes` in total, and an upload that would pass the cap is refused. Tokens with a budget may fill at most half of it, so pipelines cannot starve builders.
-- A blob is at most `max_blob_bytes` (4 GiB by default, below S3's 5 GB single `PUT`). That is far above today's 95 MB Worker cap.
-- Pulls stream through Heliopolis rather than redirecting to presigned URLs. That keeps one endpoint and one firewall rule. A redirect to presigned URLs is the next step if bandwidth matters.
+- Run one instance per registry directory. Uploads use local disk and locks are local to the process.
+- The spool limit is `max_spool_bytes`. Budgeted tokens can use up to half of it.
+- A blob can contain up to `max_blob_bytes` (4 GiB by default).
+- Pulls stream through Heliopolis. Range requests read only the requested bytes.
 
 ## Testing
 
-`cargo test -p heliopolis` runs the integration tests against an in-process
-S3 (`s3s-fs`). With `HELIOPOLIS_TEST_S3=<endpoint>,<region>,<access key>,<secret key>`
-they run against a real S3 instead, each in a new bucket. Use that for the
-provider before cut-over. Against `rclone serve s3` (v1.69.2), start rclone
-with `TZ=UTC`: it labels local times as UTC, so every object looks young and GC
-keeps it.
+Run `cargo test -p heliopolis` for HTTP integration tests. Set
+`HELIOPOLIS_TEST_DIR` to a writable test directory on a mounted share to
+run them there. Each test uses a new temporary directory.
 
-`examples/dev_token_server.rs` is a token realm for local runs that grants
-any scope it is asked for. Never deploy it.
+The example token server grants every requested scope. Use it only for local tests.
 
-## Roll-out slices
+## Production
 
-1. **This crate**: the registry, tested locally against an in-process S3 (`s3s-fs`), plus a run of the OCI conformance suite against `rclone serve s3`.
-2. **Worker as token issuer**: `/heliopolis/token` signs Heliopolis tokens with grants from today's grant SQL, for hosts and for the desktop app, each ending no later than the credential it was minted from. Builders and pipelines get push tokens, and a pipeline's carries its session's budget. Pushes move to Heliopolis behind `HELIOPOLIS_URL`. A client pushes blobs and the manifest there, then registers the manifest with the Worker's manifest `PUT` as today. The Worker keeps the Intar checks, reads the config from Heliopolis, and pushes the manifest to Heliopolis again: that checks every blob and its size under GC's lock, and makes the link young. It then writes the D1 index that the grants and the result routes read, so recording a result stays unchanged, as does provenance: a pipeline records only a manifest registered in its session. Reads fall back to R2 for what was pushed before the copy. Kino artifacts and specs stay on R2. The registry cleanup worker's sweep writes every machine manifest D1 has a row of to Heliopolis as its root set before it removes anything (a row means the image is there, and rows go only over several passes), and keeps sweeping R2 for the rest; a marked machine object that R2 lacks is no fault there. It needs `HELIOPOLIS_URL` and `HELIOPOLIS_TOKEN_KEY` as well.
-3. **Clients**: the agent, the desktop app and `intar-image-upload` use the new paths and request a scope for each repository.
-4. **Server and migration**: a release product, the systemd unit and `intar-deploy-heliopolis` in `deploy/heliopolis`, on `oci.intar.services` with HTTPS from Let's Encrypt built in (`--tls-domain`) and the bucket on Contabo; an `rclone` copy of `oci/`, links rebuilt from D1, and a dry run that diffs Heliopolis's kept set (in `report` mode) against the sweep's mark set; then the cut-over, setting `HELIOPOLIS_URL` and `HELIOPOLIS_TOKEN_KEY` on both the Worker and the registry cleanup worker: without them the cleanup worker faults on every machine image R2 lacks and writes no root set, so neither side deletes anything. That needs every reader on the new paths first: an agent still pulling the Worker's `/v2` from R2 cannot pull an image pushed only to Heliopolis.
-5. **Retire machine images in R2**: once every enrolled host reads machine images from Heliopolis, the Worker's `/v2/machines` routes go away and the machine images' objects are removed from R2. Until then the Worker's `/v2` keeps serving the agents that are already deployed, from R2. Kino artifacts and specs stay there.
+Set `HELIOPOLIS_URL` and `HELIOPOLIS_TOKEN_KEY` on both the Worker and
+the registry cleanup worker. The Worker validates manifests and records
+the image index in D1. The cleanup worker sends machine roots to Heliopolis.
+Kino artifacts and VM specifications stay in R2.

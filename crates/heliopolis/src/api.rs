@@ -14,7 +14,7 @@ use axum::{
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use crate::token::Claims;
@@ -141,6 +141,27 @@ impl Drop for Taken<'_> {
 
 async fn serve(
     State(app): State<Arc<App>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let read = matches!(method, Method::GET | Method::HEAD);
+    let work = handle(app, method, uri, headers, body);
+    if read {
+        return work.await;
+    }
+    // A disconnected client must not release a budget or lock while a
+    // blocking write can still publish its file. Finish the request in its
+    // own task. An incomplete request body still fails in the usual way.
+    tokio::spawn(work).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "registry task failed");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
+async fn handle(
+    app: Arc<App>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -306,40 +327,56 @@ async fn blob_get(app: &App, name: &str, digest: &str, request: &Request) -> Res
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
         return Ok((StatusCode::OK, headers).into_response());
     }
-    let range = request
-        .headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok());
-    let Some(object) = app.store.get(&blob_key(hex), range).await? else {
+    let Some(mut file) = app.store.open(&blob_key(hex)).await? else {
         return Ok(blob_unknown());
     };
-    let mut status = StatusCode::from_u16(object.status().as_u16()).context("S3 status")?;
-    // Some S3s (rclone's) answer a range with 200 and a Content-Range.
-    if status == StatusCode::OK
-        && object
-            .headers()
-            .contains_key(header::CONTENT_RANGE.as_str())
-    {
-        status = StatusCode::PARTIAL_CONTENT;
-    }
-    for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
-        if let Some(value) = object
-            .headers()
-            .get(name.as_str())
-            .and_then(|value| HeaderValue::from_bytes(value.as_bytes()).ok())
-        {
-            headers.insert(name, value);
+    let size = file.metadata().await?.len();
+    let (status, length) = if let Some(range) = request.headers.get(header::RANGE) {
+        let Some((start, end)) = range.to_str().ok().and_then(|s| byte_range(s, size)) else {
+            return Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+                oci_body("RANGE_INVALID", "unsatisfiable range"),
+            )
+                .into_response());
+        };
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        headers.insert(
+            header::CONTENT_RANGE,
+            header_value(&format!("bytes {start}-{end}/{size}")),
+        );
+        (StatusCode::PARTIAL_CONTENT, end - start + 1)
+    } else {
+        (StatusCode::OK, size)
+    };
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    let stream = ReaderStream::with_capacity(file.take(length), 128 * 1024);
+    Ok((status, headers, Body::from_stream(stream)).into_response())
+}
+
+fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    let last = size.checked_sub(1)?;
+    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+    let number = |s: &str| {
+        if s.starts_with('+') {
+            None
+        } else {
+            s.parse::<u64>().ok()
         }
-    }
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        return Ok((
-            status,
-            headers,
-            oci_body("RANGE_INVALID", "unsatisfiable range"),
+    };
+    let (start, end) = if start.is_empty() {
+        (size.saturating_sub(number(end)?), last)
+    } else {
+        (
+            number(start)?,
+            if end.is_empty() {
+                last
+            } else {
+                number(end)?.min(last)
+            },
         )
-            .into_response());
-    }
-    Ok((status, headers, Body::from_stream(object.bytes_stream())).into_response())
+    };
+    (start <= end).then_some((start, end))
 }
 
 async fn blob_delete(app: &App, name: &str, digest: &str, request: &Request) -> Result<Response> {
@@ -566,7 +603,7 @@ async fn append(app: &App, session: &mut Session, body: Body) -> Result<(), Box<
     Ok(())
 }
 
-/// The last chunk, the digest check, and the blob and its link in S3.
+/// The last chunk, the digest check, and the blob and its link in the registry.
 async fn upload_finish(
     app: &App,
     name: &str,
@@ -634,11 +671,9 @@ async fn finish(
 }
 
 async fn put_file(app: &App, key: &str, session: &Session) -> Result<()> {
-    let file = tokio::fs::File::open(&session.path)
+    app.store
+        .put_file(key, session.path.clone(), session.len)
         .await
-        .context("reading the spooled upload")?;
-    let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
-    app.store.put(key, body, session.len).await
 }
 
 async fn hash_file(path: &std::path::Path) -> Result<String> {
@@ -875,8 +910,18 @@ async fn tags_list(app: &App, name: &str, request: &Request) -> Result<Response>
         .list(&prefix)
         .await?
         .into_iter()
-        .filter_map(|object| object.key.strip_prefix(&prefix).map(str::to_owned))
-        .collect();
+        .map(|object| {
+            let encoded = object
+                .key
+                .strip_prefix(&prefix)
+                .context("invalid tag key")?;
+            let bytes =
+                data_encoding::BASE32_NOPAD.decode(encoded.to_ascii_uppercase().as_bytes())?;
+            let tag = String::from_utf8(bytes)?;
+            anyhow::ensure!(valid_tag(&tag), "invalid stored tag");
+            Ok(tag)
+        })
+        .collect::<Result<_>>()?;
     tags.sort();
     if let Some(last) = query(&request.uri, "last") {
         tags.retain(|tag| *tag > last);
@@ -964,7 +1009,7 @@ async fn roots(app: &App, name: &str, request: Request, body: Body) -> Result<Re
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// What the bucket stores (`stored`, every blob and manifest, kept or not)
+/// What the registry stores (`stored`, every blob and manifest, kept or not)
 /// and each root of `name` with everything it references (`images`).
 /// Shared blobs count in every image that holds them. Not OCI; it needs the
 /// `roots` grant, and it reads without the GC lock, so it is a snapshot.
@@ -975,8 +1020,8 @@ async fn usage(app: &App, name: &str, request: &Request) -> Result<Response> {
     let manifests_prefix = format!("repositories/{name}/_manifests/sha256/");
     let roots_key = roots_key(name);
     let (blobs, manifests, roots) = tokio::try_join!(
-        app.store.list_hex("oci/sha256/"),
-        app.store.list_hex(&manifests_prefix),
+        app.store.list("oci/sha256/"),
+        app.store.list(&manifests_prefix),
         app.store.get_bytes(&roots_key),
     )?;
     let sizes: std::collections::HashMap<String, u64> = blobs
