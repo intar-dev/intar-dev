@@ -2449,20 +2449,20 @@ fn main() {
                     }
                 })
                 .detach();
+                cx.set_global(MainWindow(
+                    view.downgrade(),
+                    window.window_handle().window_id(),
+                ));
+                cx.activate(true);
                 view
             });
-            match opened {
-                Ok(window) => {
-                    if let Ok(view) = window.entity(cx) {
-                        cx.set_global(MainWindow(view.downgrade(), window.window_id()));
-                    }
-                    cx.activate(true);
-                }
-                Err(error) => {
+            cx.spawn(async move |cx| {
+                if let Err(error) = opened.await {
                     eprintln!("jumper: could not open a window: {error}");
-                    cx.quit();
+                    cx.update(|cx| cx.quit());
                 }
-            }
+            })
+            .detach();
         });
 }
 
@@ -2973,6 +2973,21 @@ mod tests {
             }))
         );
         assert!(!view.read_with(cx, |view, _| view.confirm_solution));
+    }
+
+    #[gpui::test]
+    fn concurrent_settings_requests_open_one_window(cx: &mut TestAppContext) {
+        let (view, main, mut heard) = open(cx, State::default());
+        main.update(|_, cx| {
+            ui::settings_window::open(&view, None, cx);
+            ui::settings_window::open(&view, Some(SettingsSection::Storage), cx);
+        });
+        main.run_until_parked();
+        assert_eq!(main.windows().len(), 2);
+        assert_eq!(
+            heard.try_recv().ok(),
+            Some(Command::Storage(state::StorageCall::Measure))
+        );
     }
 
     #[gpui::test]
