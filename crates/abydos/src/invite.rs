@@ -120,7 +120,7 @@ pub struct HostIdentity {
 impl HostIdentity {
     /// A new certificate, key and secret.
     pub fn generate() -> Result<HostIdentity, InviteError> {
-        let CertifiedKey { cert, key_pair } =
+        let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec![CERT_NAME.into()])
                 .map_err(|error| InviteError::Certificate(error.to_string()))?;
         let mut secret = [0u8; 4];
@@ -129,7 +129,7 @@ impl HostIdentity {
             .map_err(|_| InviteError::Certificate("no randomness".into()))?;
         Ok(HostIdentity {
             certificate: cert.der().to_vec(),
-            key: key_pair.serialize_der(),
+            key: signing_key.serialize_der(),
             secret: u32::from_be_bytes(secret) & ((1 << SECRET_BITS) - 1),
         })
     }
