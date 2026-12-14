@@ -1,5 +1,5 @@
 # The published QEMU builds the app's tooling takes: the set (qemu/v<set>) and
 # each target's archive by SHA-256. qemu.yml writes this after it published a
 # set; fetch.sh takes nothing else.
-set 6425a644d1d0
-macos arm64 daaa61651a26ba9fb60e3ae39be793e30bbd7b85c288d8ea55232f7f1003ffa0
+set a97282bf7ae8
+macos arm64 ce1b6aba809a94bf5bd889282a13a2973a94c25448d3684d6771b433ce132223
