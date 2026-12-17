@@ -5,6 +5,8 @@ import hetznerLogo from "@/assets/hetzner-logo.webp";
 import hosttechLogo from "@/assets/hosttech-logo.svg?url";
 import hosttechLogoLight from "@/assets/hosttech-logo-light.svg?url";
 import namespaceLogo from "@/assets/namespace-logo.png";
+import seibertLogoDark from "@/assets/seibert-logo-dark.svg?url";
+import seibertLogoLight from "@/assets/seibert-logo-light.svg?url";
 import { InlineFeedback } from "../patterns/InlineFeedback";
 import { MetaLine } from "../patterns/MetaLine";
 import { useCallbackErrorCode } from "../hooks/useCallbackErrorCode";
@@ -291,7 +293,7 @@ function SponsorMarks() {
       className="mx-auto flex w-full max-w-7xl flex-col items-center gap-4 px-[var(--page-inset)] pt-10 sm:pt-12"
     >
       <p id="landing-sponsors-heading" className="text-label">
-        Infrastructure by
+        Sponsors
       </p>
       <div className="flex flex-wrap items-center justify-center gap-x-10 gap-y-3">
         <a
@@ -341,6 +343,27 @@ function SponsorMarks() {
             height={195.1}
             alt="hosttech"
             className="hidden h-6 w-auto dark:block"
+          />
+        </a>
+        <a
+          href="https://gpt.seibert.ai/"
+          target="_blank"
+          rel="noreferrer"
+          className={sponsorLinkClassName}
+        >
+          <img
+            src={seibertLogoLight}
+            width={154}
+            height={40}
+            alt="Seibert"
+            className="h-7 w-auto dark:hidden"
+          />
+          <img
+            src={seibertLogoDark}
+            width={154}
+            height={40}
+            alt="Seibert"
+            className="hidden h-7 w-auto dark:block"
           />
         </a>
       </div>
