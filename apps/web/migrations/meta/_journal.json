@@ -407,6 +407,13 @@
       "when": 1796561274138,
       "tag": "0057_supreme_madame_masque",
       "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "6",
+      "when": 1796681015839,
+      "tag": "0058_tired_inhumans",
+      "breakpoints": true
     }
   ]
 }

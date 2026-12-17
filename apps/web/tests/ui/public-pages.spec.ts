@@ -140,3 +140,21 @@ test.describe("on a phone", () => {
     });
   }
 });
+
+test("a badge page shows the verified badge and how to share it", async ({ page, ui }) => {
+  await ui.open({ path: "/badges/badge-network-basics", sessionRole: "anonymous", theme: "light" });
+
+  await expect(page.getByRole("heading", { level: 1, name: "Network basics" })).toBeVisible();
+  await expect(page.getByText("Awarded to Ada Learner")).toBeVisible();
+  await expect(page.getByText("Signature verified (Open Badges 3.0)")).toBeVisible();
+  await expect(page.getByRole("img", { name: "Network basics badge" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Add to LinkedIn" })).toHaveAttribute(
+    "href",
+    /^https:\/\/www\.linkedin\.com\/profile\/add\?startTask=CERTIFICATION_NAME&name=Network\+basics/,
+  );
+  await expect(page.getByRole("link", { name: "Download badge" })).toHaveAttribute(
+    "href",
+    "/api/public/badges/badge-network-basics/image",
+  );
+  await expectNoHorizontalOverflow(page);
+});

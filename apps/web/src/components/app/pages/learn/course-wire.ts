@@ -273,6 +273,34 @@ function courseLectureScopeQuery(route: CourseRouteRef): string {
   return route.scope === "organization-private" ? "?scope=private" : "?scope=public";
 }
 
+export interface PublicBadge {
+  badgeId: string;
+  courseId: string;
+  courseTitle: string;
+  issuedAt: number;
+  recipientName: string;
+  verified: boolean;
+  credentialUrl: string;
+  imageUrl: string;
+}
+
+const coursePath = (courseId: string) => `/api/courses/${encodeURIComponent(courseId)}/badge`;
+
+export async function fetchCourseBadge(courseId: string): Promise<{ badgeId: string | null }> {
+  const response = await fetch(coursePath(courseId), { credentials: "include" });
+  return parseCourseResponse(response, "badge");
+}
+
+export async function claimCourseBadge(courseId: string): Promise<{ badgeId: string }> {
+  const response = await fetch(coursePath(courseId), { method: "POST", credentials: "include" });
+  return parseCourseResponse(response, "badge");
+}
+
+export async function fetchPublicBadge(badgeId: string): Promise<PublicBadge> {
+  const response = await fetch(`/api/public/badges/${encodeURIComponent(badgeId)}/verify`);
+  return parseCourseResponse(response, "badge");
+}
+
 async function parseCourseResponse<T>(response: Response, label: string): Promise<T> {
   const body = (await response.json().catch(() => null)) as {
     error?: string;

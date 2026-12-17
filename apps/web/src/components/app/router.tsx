@@ -71,6 +71,19 @@ const publicCatalogRoute = createRoute({
   ),
 });
 
+// A badge is shared on purpose, but it names its owner: keep it out of search.
+const publicBadgeRoute = createRoute({
+  getParentRoute: () => marketingLayoutRoute,
+  path: "badges/$badgeId",
+  head: () =>
+    routeHead("Badge", "An Open Badge for a completed Intar course.", { noindex: true }),
+  pendingComponent: FullPageRoutePending,
+  component: lazyRouteComponent(
+    () => import("./pages/public/PublicBadge"),
+    "PublicBadge",
+  ),
+});
+
 const publicCourseRoute = createRoute({
   getParentRoute: () => marketingLayoutRoute,
   path: "catalog/$courseId",
@@ -522,6 +535,7 @@ const routeTree = rootRoute.addChildren([
     indexRoute,
     publicCatalogRoute,
     publicCourseRoute,
+    publicBadgeRoute,
     desktopAppRoute,
     imprintRoute,
     privacyRoute,
