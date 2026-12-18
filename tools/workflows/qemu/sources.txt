@@ -1,6 +1,6 @@
 # What the app's QEMU is built from: name, URL, SHA-256. build.sh downloads
 # and checks each; a change here is a new QEMU set (crates/zpm/src/bundled.rs).
-qemu https://download.qemu.org/qemu-11.1.3.tar.xz 5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22
+qemu https://download.qemu.org/qemu-11.1.4.tar.xz 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
 glib https://download.gnome.org/sources/glib/2.90/glib-2.90.1.tar.xz 93c941aa17d5eb1d53fe838365f29a8b4e539c222a256d974ec8f30fc413e396
 libslirp https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.7/libslirp-v4.9.7.tar.gz d2567fa06a6357c7755d61c67293b2c0bf069b3f2173bde6b76cf768529a1938
 # Build tools; nothing of them is in the archive.
