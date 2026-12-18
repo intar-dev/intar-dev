@@ -33,10 +33,10 @@
 use crate::config::{BuildArch, QemuBuildConfig};
 
 /// Debian source package version. The source package name is linux.
-pub const KERNEL_SOURCE_VERSION: &str = "6.12.118-1";
+pub const KERNEL_SOURCE_VERSION: &str = "6.12.121-1";
 
 /// Upstream version that the Debian source package is based on.
-pub const KERNEL_UPSTREAM_VERSION: &str = "6.12.118";
+pub const KERNEL_UPSTREAM_VERSION: &str = "6.12.121";
 
 /// Value of CONFIG_LOCALVERSION: none, so the release string is the upstream
 /// version, the shape guests expect from uname -r.
@@ -45,7 +45,7 @@ pub const KERNEL_LOCALVERSION: &str = "";
 /// Directory that holds the source files: the pool of the same dated
 /// snapshot as [`KERNEL_APT_SNAPSHOT`]. Debian's moving pool drops a version
 /// once a newer one lands, which broke every cold base build (#288).
-pub const KERNEL_SOURCE_BASE_URL: &str = "https://snapshot.debian.org/archive/debian-security/20261122T200302Z/pool/updates/main/l/linux";
+pub const KERNEL_SOURCE_BASE_URL: &str = "https://snapshot.debian.org/archive/debian-security/20261207T121001Z/pool/updates/main/l/linux";
 
 /// Dated Debian snapshot that the kernel stage installs its toolchain from.
 /// A floating compiler would break the reproducibility claim, so the stage
@@ -99,19 +99,19 @@ pub struct KernelSourceFile {
 /// sha256 of the two tarballs, and the build checks all three independently.
 pub const KERNEL_SOURCE_FILES: &[KernelSourceFile] = &[
     KernelSourceFile {
-        name: "linux_6.12.118-1.dsc",
-        sha256: "c0d49c11a1121881a1bdec865a6c980ba500aaf46fdd8c1a80d998ec5b2b41da",
-        size_bytes: 290_418,
+        name: "linux_6.12.121-1.dsc",
+        sha256: "f797eb2d85d439f91bb4a9b581a66194f1f562448f0f868fe47ec956d05fead3",
+        size_bytes: 290_424,
     },
     KernelSourceFile {
-        name: "linux_6.12.118.orig.tar.xz",
-        sha256: "f2ea408932fc885642003e5e38c0907e9f76947f1cd62674655d9a0d54c0c992",
-        size_bytes: 151_944_636,
+        name: "linux_6.12.121.orig.tar.xz",
+        sha256: "62da24bb5ea2645455afe626a41c9ad939ef615814d2a619a626d980f55424dd",
+        size_bytes: 152_123_912,
     },
     KernelSourceFile {
-        name: "linux_6.12.118-1.debian.tar.xz",
-        sha256: "b7d97f5313ee73c35f6c64f18c4810a2872e329f63de143d3043ef29330984f5",
-        size_bytes: 2_010_944,
+        name: "linux_6.12.121-1.debian.tar.xz",
+        sha256: "4b4d643a56b6e2600f69920e0ae9d35f687eb2736f77497280b4cd2e8ab26b81",
+        size_bytes: 2_061_388,
     },
 ];
 
@@ -485,11 +485,11 @@ const KERNEL_ARTIFACT_RELEASES: &str = "https://github.com/intar-dev/intar-dev/r
 /// set; these pins are what an image trusts, the release is only where the
 /// bytes are kept. A profile change needs new pins: run the workflow on the
 /// branch, then put the checksums it prints here.
-pub const KERNEL_ARTIFACT_SET: &str = "a56b9fe30360";
+pub const KERNEL_ARTIFACT_SET: &str = "a4b9368a1bad";
 const KERNEL_ARTIFACT_SHA256_AMD64: &str =
-    "f8d99fe9934dd9d977d259d22e867064f40f96b38630ff59f06b82c1f8a869f4";
+    "33a712089cf53dd137ac63ae2154ae46fe0cd9e6578689b3b2a40aec39d7afe1";
 const KERNEL_ARTIFACT_SHA256_ARM64: &str =
-    "2ef9c715cf8d1e28b3714b3e1c86701e1adab5c61e9c1007178419ec516e92f3";
+    "7ce6141393f12f4020a4593f3deb0ae29d77909b079c2249cf07499506aa0bb5";
 
 /// The identity of the kernels this source builds, for both architectures:
 /// every input that decides a published file's bytes.
@@ -660,9 +660,9 @@ mod tests {
 
     #[test]
     fn kernel_release_and_boot_artifact_names_are_stable() {
-        assert_eq!(kernel_release(), "6.12.118");
-        assert_eq!(kernel_image_file_name(), "vmlinuz-6.12.118");
-        assert_eq!(kernel_initrd_file_name(), "initrd.img-6.12.118");
+        assert_eq!(kernel_release(), "6.12.121");
+        assert_eq!(kernel_image_file_name(), "vmlinuz-6.12.121");
+        assert_eq!(kernel_initrd_file_name(), "initrd.img-6.12.121");
     }
 
     #[test]
@@ -670,9 +670,9 @@ mod tests {
         let script = render_kernel_build_script(&jobs_config(3));
 
         // Pinned source, verified before unpacking.
-        assert!(script.contains("linux_6.12.118-1.dsc"));
-        assert!(script.contains("linux_6.12.118.orig.tar.xz"));
-        assert!(script.contains("linux_6.12.118-1.debian.tar.xz"));
+        assert!(script.contains("linux_6.12.121-1.dsc"));
+        assert!(script.contains("linux_6.12.121.orig.tar.xz"));
+        assert!(script.contains("linux_6.12.121-1.debian.tar.xz"));
         assert!(script.contains("sha256sum --check --strict --quiet"));
         // Pinned toolchain, from one dated snapshot, with the two runtime
         // binaries pinned to an exact version.
@@ -706,7 +706,7 @@ mod tests {
         assert!(script.contains("require_makefile_version SUBLEVEL \"$upstream_patch\""));
         assert!(script.contains("upstream_major='6'"));
         assert!(script.contains("upstream_minor='12'"));
-        assert!(script.contains("upstream_patch='118'"));
+        assert!(script.contains("upstream_patch='121'"));
         // Reproducible inputs.
         assert!(script.contains("KBUILD_BUILD_TIMESTAMP="));
         assert!(script.contains("SOURCE_DATE_EPOCH="));
@@ -902,7 +902,7 @@ mod tests {
         harness.push_str(fragment);
 
         let state = tempfile::tempdir().unwrap();
-        std::fs::write(state.path().join("linux_6.12.118-1.dsc"), "dsc\n").unwrap();
+        std::fs::write(state.path().join("linux_6.12.121-1.dsc"), "dsc\n").unwrap();
         if pre_existing_target {
             let stale = state.path().join("unpacked");
             std::fs::create_dir_all(&stale).unwrap();
@@ -953,11 +953,11 @@ mod tests {
     fn the_unpack_step_leaves_no_existing_target_for_dpkg_source() {
         // dpkg-source fails on an existing target, so the step must remove a
         // stale one and must not create the target itself.
-        let (ok, log, _) = run_unpack_step(false, "118");
+        let (ok, log, _) = run_unpack_step(false, "121");
         assert!(ok, "a clean state directory must work");
         assert_eq!(log, "existed=no\n");
 
-        let (ok, log, _) = run_unpack_step(true, "118");
+        let (ok, log, _) = run_unpack_step(true, "121");
         assert!(ok, "a stale target from an earlier run must be removed");
         assert_eq!(log, "existed=no\n", "dpkg-source must never see the target");
     }
@@ -967,7 +967,7 @@ mod tests {
         let (ok, _, stderr) = run_unpack_step(false, "95");
         assert!(!ok, "a mismatched upstream version must fail the build");
         assert!(
-            stderr.contains("does not declare SUBLEVEL = 118"),
+            stderr.contains("does not declare SUBLEVEL = 121"),
             "the failure must name the missing version line: {stderr}"
         );
     }
