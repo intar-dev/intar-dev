@@ -1354,7 +1354,7 @@ function buildAuthInstance() {
             organizationId: provider.organizationId,
           });
         },
-        // Added by patches/@better-auth%2Fsso@1.7.6.patch. A login its
+        // Added by the @better-auth/sso patch in patches/. A login its
         // organization removed goes no further. An explicit link binds the
         // verified identity to the signed-in account before the plugin
         // resolves a user by subject or email.

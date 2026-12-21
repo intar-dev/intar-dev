@@ -12,9 +12,9 @@
     "packages/*"
   ],
   "devDependencies": {
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.168.0"
+    "wrangler": "^4.176.2"
   },
   "scripts": {
     "check:imports": "bun tools/check-import-boundaries.ts",
@@ -29,17 +29,12 @@
     "build": "bun run build:web"
   },
   "overrides": {
-    "@better-auth/core": "1.7.28",
+    "@better-auth/core": "1.7.31",
     "css-what": "8.1.0",
-    "esbuild": "0.28.2",
-    "fast-xml-parser": "5.12.1",
-    "rolldown": "1.2.19",
-    "undici": "7.30.2",
-    "vite": "8.3.8",
-    "ws": "8.23.1"
+    "esbuild": "0.28.2"
   },
   "patchedDependencies": {
-    "@better-auth/sso@1.7.28": "patches/@better-auth%2Fsso@1.7.28.patch",
-    "@better-auth/core@1.7.28": "patches/@better-auth%2Fcore@1.7.28.patch"
+    "@better-auth/sso@1.7.31": "patches/@better-auth%2Fsso@1.7.31.patch",
+    "@better-auth/core@1.7.31": "patches/@better-auth%2Fcore@1.7.31.patch"
   }
 }
