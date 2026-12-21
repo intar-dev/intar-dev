@@ -256,8 +256,8 @@ jobs:
       app: ${{ steps.lanes.outputs.app == 'true' }}
       docs: ${{ steps.lanes.outputs.docs == 'true' || steps.lanes.outputs.docs_touched == 'true' }}
       web_inputs: ${{ steps.inputs.outputs.web }}
-      web_touched: ${{ steps.lanes.outputs.web_touched }}
       docs_inputs: ${{ steps.inputs.outputs.docs }}
+      web_touched: ${{ steps.lanes.outputs.web_touched }}
       base: ${{ steps.lanes.outputs.base }}
     permissions:
       contents: read
@@ -370,22 +370,22 @@ jobs:
           persist-credentials: false
       - name: Set up cuenv
         uses: ./.github/actions/setup-cuenv
-      - name: Preflight jailed release runner
-        if: matrix.project == 'intar-agent'
+      - if: matrix.project == 'intar-agent'
+        name: Preflight jailed release runner
         run: cuenv task -p ci --package ci release-preflight-jailed-release-runner
-      - name: Set the release version
-        env:
+      - env:
           MANIFEST: ${{ matrix.manifest }}
           PACKAGE: ${{ matrix.package }}
           VERSION: ${{ matrix.version }}
+        name: Set the release version
         run: cuenv task -p ci --package ci release-apply-version
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-unknown-linux-musl
           namespace-cache: ${{ matrix.runner != 'ubuntu-24.04' }}
-      - name: Restore the agent release's Cargo cache
-        if: matrix.project == 'intar-agent'
+      - if: matrix.project == 'intar-agent'
+        name: Restore the agent release's Cargo cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |-
@@ -395,36 +395,36 @@ jobs:
             ~/.cargo/git/db
           key: intar-agent-release-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: intar-agent-release-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Build the app's bundle
-        if: matrix.project == 'intar-desktop'
-        env:
+      - env:
           VERSION: ${{ matrix.version }}
+        if: matrix.project == 'intar-desktop'
+        name: Build the app's bundle
         run: cuenv task -p ci --package ci release-build-jumper-macos
-      - name: Build release artifacts
-        if: matrix.project != 'intar-desktop'
-        env:
+      - env:
           PACKAGE: ${{ matrix.package }}
           BINARY: ${{ matrix.binary }}
           VERSION: ${{ matrix.version }}
+        if: matrix.project != 'intar-desktop'
+        name: Build release artifacts
         run: cuenv task -p ci --package ci release-build-release-artifacts
       - name: Test personal-host installer
         if: matrix.project == 'intar-agent'
         run: cuenv task installer-tests
-      - name: Run privileged agent package smoke
+      - env:
+          VERSION: ${{ matrix.version }}
         if: matrix.project == 'intar-agent'
-        env:
-          VERSION: ${{ matrix.version }}
+        name: Run privileged agent package smoke
         run: cuenv task -p ci --package ci release-privileged-agent-package-smoke
-      - name: Smoke-test image CLI release package
-        if: matrix.project == 'intar-image-cli'
-        env:
+      - env:
           VERSION: ${{ matrix.version }}
+        if: matrix.project == 'intar-image-cli'
+        name: Smoke-test image CLI release package
         run: cuenv task -p ci --package ci release-smoke-test-image-cli-package
-      - name: Check the release payload
-        if: hashFiles('tools/workflows/release/check-release-payload.sh') != ''
-        env:
+      - env:
           BINARY: ${{ matrix.binary }}
           VERSION: ${{ matrix.version }}
+        if: hashFiles('tools/workflows/release/check-release-payload.sh') != ''
+        name: Check the release payload
         run: cuenv task -p ci --package ci release-check-release-payload
   pr-title:
     name: pr-title
