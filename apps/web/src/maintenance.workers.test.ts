@@ -52,13 +52,13 @@ describe("control-plane maintenance fence", () => {
         code: "maintenance",
       });
 
-      await runtime.alarm();
+      await runtime.alarm!();
       await expect(state.storage.getAlarm()).resolves.toBeNull();
 
-      await runtime.webSocketMessage(socket, "{}");
+      await runtime.webSocketMessage!(socket, "{}");
       expect(close).toHaveBeenCalledWith(1012, "maintenance");
-      await runtime.webSocketClose(socket, 1000, "closed", true);
-      await runtime.webSocketError(socket, new Error("closed"));
+      await runtime.webSocketClose!(socket, 1000, "closed", true);
+      await runtime.webSocketError!(socket, new Error("closed"));
     });
     expect(databaseAccess).not.toHaveBeenCalled();
   });

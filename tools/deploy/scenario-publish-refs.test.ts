@@ -16,8 +16,9 @@ const git = (...args: string[]) =>
 
 /** Runs the check against a built configuration with these variables. */
 function check(vars: Record<string, string>) {
-  const config = join(dir, "wrangler.json");
-  writeFileSync(config, JSON.stringify({ vars }));
+  const config = join(dir, "worker.config.json");
+  const env = Object.fromEntries(Object.entries(vars).map(([name, value]) => [name, { type: "text", value }]));
+  writeFileSync(config, JSON.stringify({ env }));
   const result = spawnSync("bash", [script, config], {
     encoding: "utf8", env: { ...process.env, SCENARIO_PUBLISH_REMOTE: remote },
   });

@@ -32,25 +32,21 @@ const DEPLOY_LIVENESS_TIMEOUT_MS = 20_000;
 interface RunOptions {
   mode?: string;
   configuredMode?: string;
-  configRoutes?: boolean;
-  configMigrations?: unknown[];
-  configDurableObjects?: { bindings: unknown[] };
+  /** Merged over the built configuration. */
+  config?: Record<string, unknown>;
+  configEnv?: Record<string, unknown>;
   configBucket?: string;
   deployedBucket?: string;
   parentTag?: string;
   parentBinding?: boolean;
   collectorAbsent?: boolean;
   schedule?: string;
-  /** Overrides the target list of the recorded deploy event. */
-  deployTargets?: string;
   /** Overrides the body of the account API schedules response. */
   schedulesBody?: string;
   /** Overrides the body of the account API subdomain response. */
   subdomainBody?: string;
   /** Overrides the tag annotation of the deployed version. */
   versionTag?: string;
-  /** Drops the --tag argument from the recorded deploy invocation. */
-  deployTagArgument?: boolean;
   workersDevEnabled?: boolean;
   deploySucceeds?: boolean;
   liveChildMode?: string;
@@ -69,6 +65,7 @@ function fakeBunx(): string {
   return [
     "#!/usr/bin/env bash",
     "set -u",
+    '[ "$1" != --no-install ] || shift',
     "shift",
     'if [ "$1 $2" = "deployments status" ]; then',
     '  if [ "$4" = "intar-dev" ]; then',
@@ -95,26 +92,10 @@ function fakeBunx(): string {
     "  exit 0",
     "fi",
     'if [ "$1" = "deploy" ]; then',
-    '  tag=""',
-    '  previous=""',
-    '  for argument in "$@"; do',
-    '    if [ "$previous" = "--tag" ]; then tag="$argument"; fi',
-    '    previous="$argument"',
-    "  done",
-    '  if [ "$MOCK_DEPLOY_SUCCEEDS" = true ]; then',
-    '    printf "%s" "$DEPLOYED_VERSION_ID" > "$MOCK_STATE"',
-    "    args='[\"deploy\",\"--name\",\"intar-dev-image-registry-cleanup\"]'",
-    '    if [ "$MOCK_DEPLOY_TAG_ARGUMENT" = true ]; then',
-    '      args="$(jq -cn --argjson args "$args" --arg tag "$tag" \'$args + ["--tag",$tag]\')"',
-    "    fi",
-    "    jq -cn --argjson args \"$args\" --arg id \"$DEPLOYED_VERSION_ID\" '{type:\"wrangler-session\",version:1,command_line_args:$args}' > \"$WRANGLER_OUTPUT_FILE_PATH\"",
-    "    # Wrangler 4.131.1 records the deploy event with worker_tag null even",
-    "    # when --tag was passed, so the proof reads the version annotation.",
-    "    jq -cn --argjson targets \"$MOCK_DEPLOY_TARGETS\" --arg id \"$DEPLOYED_VERSION_ID\" '{type:\"deploy\",version:1,worker_name:\"intar-dev-image-registry-cleanup\",worker_tag:null,version_id:$id,targets:$targets}' >> \"$WRANGLER_OUTPUT_FILE_PATH\"",
-    "    exit 0",
-    "  fi",
-    '  jq -cn \'{type:"command-failed\",version:1}\' > "$WRANGLER_OUTPUT_FILE_PATH"',
-    "  exit 42",
+    '  [ -f ".cloudflare/output/v1/workers/intar-dev-image-registry-cleanup/worker.config.json" ] || exit 93',
+    '  [ "$MOCK_DEPLOY_SUCCEEDS" = true ] || exit 42',
+    '  printf "%s" "$DEPLOYED_VERSION_ID" > "$MOCK_STATE"',
+    "  exit 0",
     "fi",
     "exit 91",
     "",
@@ -158,9 +139,9 @@ function runDeployment(options: RunOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), "intar-registry-cleanup-deploy-test-"));
   const bin = join(root, "bin");
   const runnerTemp = join(root, "runner");
-  const cleanupDir = join(root, "dist", "intar_dev_image_registry_cleanup");
+  const cleanupDir = join(root, ".cloudflare/output/v1/workers/intar-dev-image-registry-cleanup");
   const state = join(root, "state");
-  const config = join(cleanupDir, "wrangler.json");
+  const config = join(cleanupDir, "worker.config.json");
   const evidence = join(root, "evidence.json");
   mkdirSync(bin, { recursive: true });
   mkdirSync(runnerTemp, { recursive: true });
@@ -170,34 +151,17 @@ function runDeployment(options: RunOptions = {}) {
     config,
     JSON.stringify({
       name: "intar-dev-image-registry-cleanup",
-      main: "entry.mjs",
-      // The shape below is the one Wrangler emits for this auxiliary worker:
-      // normalised empty arrays and objects, not absent keys.
-      migrations: options.configMigrations ?? [],
-      durable_objects: options.configDurableObjects ?? { bindings: [] },
-      assets: null,
-      routes: options.configRoutes === true
-        ? [{ pattern: "cleanup.intar.dev", custom_domain: true }]
-        : null,
-      workers_dev: false,
-      preview_urls: false,
-      vars: { REGISTRY_CLEANUP_MODE: options.configuredMode ?? mode },
-      triggers: { crons: [cleanupCron] },
-      d1_databases: [{ binding: "DB", database_id: databaseId }],
-      r2_buckets: [
-        {
-          binding: "VM_IMAGE_REGISTRY_BUCKET",
-          bucket_name: options.configBucket ?? bucketName,
-          jurisdiction: "eu",
-        },
-      ],
-      services: [
-        {
-          binding: "CONTROL_PLANE",
-          service: "intar-dev",
-          entrypoint: "MaintenanceState",
-        },
-      ],
+      workersDev: false,
+      previewUrls: false,
+      triggers: [{ type: "scheduled", schedule: cleanupCron }],
+      env: {
+        REGISTRY_CLEANUP_MODE: { type: "text", value: options.configuredMode ?? mode },
+        DB: { type: "d1", id: databaseId },
+        VM_IMAGE_REGISTRY_BUCKET: { type: "r2", name: options.configBucket ?? bucketName, jurisdiction: "eu" },
+        CONTROL_PLANE: { type: "worker", worker: "intar-dev", exportName: "MaintenanceState" },
+        ...options.configEnv,
+      },
+      ...options.config,
     }),
   );
 
@@ -210,7 +174,6 @@ function runDeployment(options: RunOptions = {}) {
       "#!/usr/bin/env bash",
       "set -u",
       'case "$1" in',
-      '  *wrangler-output.ts) jq -cn --arg id "$DEPLOYED_VERSION_ID" \'{versionId:$id}\' ;;',
       "  *worker-version.ts) exit 0 ;;",
       "  *) exit 91 ;;",
       "esac",
@@ -353,10 +316,6 @@ function runDeployment(options: RunOptions = {}) {
             errors: [],
             messages: [],
           }),
-        MOCK_DEPLOY_TARGETS:
-          options.deployTargets ??
-          JSON.stringify(["schedule: " + (options.schedule ?? cleanupCron)]),
-        MOCK_DEPLOY_TAG_ARGUMENT: String(options.deployTagArgument ?? true),
         MOCK_WORKERS_DEV_ENABLED: String(options.workersDevEnabled ?? false),
         MOCK_SUBDOMAIN_BODY:
           options.subdomainBody ??
@@ -429,7 +388,7 @@ describe("image registry cleanup deployment", () => {
   }, DEPLOY_LIVENESS_TIMEOUT_MS);
 
   it("refuses a public route on the cleanup worker", () => {
-    const run = runDeployment({ configRoutes: true });
+    const run = runDeployment({ config: { domains: ["cleanup.intar.dev"] } });
     try {
       expect(run.result.status).not.toBe(0);
       expect(run.state).toBe(beforeVersionId);
@@ -439,21 +398,9 @@ describe("image registry cleanup deployment", () => {
     }
   });
 
-  it("accepts the normalised empty migrations and durable objects of the built config", () => {
-    // Wrangler emits "migrations": [] and {"bindings": []} for this worker. A
-    // check that compares either to null refuses the artifact the build makes.
-    const run = runDeployment();
-    try {
-      expect(run.result.status, run.result.stderr).toBe(0);
-      expect(run.evidence).not.toBeNull();
-    } finally {
-      run.cleanup();
-    }
-  }, DEPLOY_LIVENESS_TIMEOUT_MS);
-
-  it("refuses a cleanup worker that owns schema migrations", () => {
+  it("refuses a cleanup worker that exports a durable object", () => {
     const run = runDeployment({
-      configMigrations: [{ tag: "v1", new_sqlite_classes: ["CleanupDO"] }],
+      config: { exports: { CleanupDO: { type: "durable-object", storage: "sqlite" } } },
     });
     try {
       expect(run.result.status).not.toBe(0);
@@ -465,9 +412,7 @@ describe("image registry cleanup deployment", () => {
 
   it("refuses a cleanup worker that binds a durable object", () => {
     const run = runDeployment({
-      configDurableObjects: {
-        bindings: [{ name: "CLEANUP", class_name: "CleanupDO" }],
-      },
+      configEnv: { CLEANUP: { type: "durable-object", worker: "intar-dev", exportName: "HostRuntimeDO" } },
     });
     try {
       expect(run.result.status).not.toBe(0);
@@ -778,65 +723,10 @@ describe("image registry cleanup deployment", () => {
     }
   }, DEPLOY_LIVENESS_TIMEOUT_MS);
 
-  it("accepts the deploy event of Wrangler 4.131.1: no worker_tag, the cron target", () => {
-    // Wrangler records worker_tag as null even when --tag was passed, and it
-    // reports the cron trigger as the sole target of this worker.
-    const run = runDeployment();
-    try {
-      expect(run.result.status, run.result.stderr).toBe(0);
-      expect(run.evidence).toMatchObject({
-        deploy_tag: "cleanup-" + sourceSha.slice(0, 12) + "-report-only",
-        tested_source_proven: true,
-      });
-      const deployEvent = String(run.evidence?.wrangler_deploy_ndjson).split("\n");
-      expect(deployEvent).toContainEqual(
-        expect.stringContaining('"worker_tag":null'),
-      );
-    } finally {
-      run.cleanup();
-    }
-  }, DEPLOY_LIVENESS_TIMEOUT_MS);
-
-  it("refuses a deploy event that reports no cron target", () => {
-    const run = runDeployment({ deployTargets: "[]" });
-    try {
-      expect(run.result.status).not.toBe(0);
-      expect(run.evidence).toBeNull();
-    } finally {
-      run.cleanup();
-    }
-  }, DEPLOY_LIVENESS_TIMEOUT_MS);
-
-  it("refuses a deploy event that reports a public workers.dev target", () => {
-    // A length check on the target list counts this target as private.
-    const run = runDeployment({
-      deployTargets: JSON.stringify([
-        "schedule: " + cleanupCron,
-        "https://intar-dev-image-registry-cleanup.example.workers.dev",
-      ]),
-    });
-    try {
-      expect(run.result.status).not.toBe(0);
-      expect(run.evidence).toBeNull();
-    } finally {
-      run.cleanup();
-    }
-  }, DEPLOY_LIVENESS_TIMEOUT_MS);
-
   it("refuses a deployed version that carries a different tag annotation", () => {
     const run = runDeployment({
       versionTag: "cleanup-" + "b".repeat(12) + "-report-only",
     });
-    try {
-      expect(run.result.status).not.toBe(0);
-      expect(run.evidence).toBeNull();
-    } finally {
-      run.cleanup();
-    }
-  }, DEPLOY_LIVENESS_TIMEOUT_MS);
-
-  it("refuses a recorded invocation without the --tag argument", () => {
-    const run = runDeployment({ deployTagArgument: false });
     try {
       expect(run.result.status).not.toBe(0);
       expect(run.evidence).toBeNull();
@@ -937,11 +827,8 @@ describe("image registry cleanup deployment", () => {
   }, DEPLOY_LIVENESS_TIMEOUT_MS);
 
   it("deploys the built configuration with no rollback path", () => {
-    expect(script).toContain("bunx wrangler deploy");
-    expect(script).toContain("tools/deploy/wrangler-output.ts");
-    expect(script).toContain("--experimental-provision=false");
-    expect(script).toContain("--autoconfig=false");
-    expect(script).toMatch(/--config "\$\{config\}"/u);
+    expect(script).toContain("bunx --no-install cf deploy --prebuilt --no-provision --force");
+    expect(script).toContain('--worker "${worker_name}"');
     expect(script).toMatch(/--tag "\$\{deploy_tag\}"/u);
     expect(script).not.toMatch(/rollback|restore_previous/iu);
   });

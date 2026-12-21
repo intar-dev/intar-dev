@@ -25,7 +25,7 @@
  *
  *   bun tools/deploy/release-pins.ts [--print] [--assume-stored]
  *
- * In GitHub Actions it writes the pins into DEPLOYMENT_CONFIG's vars. --print
+ * In GitHub Actions it writes the pins into DEPLOYMENT_CONFIG's env. --print
  * prints them instead, and --assume-stored skips the registry query, for a
  * dry run on a developer's computer.
  */
@@ -350,8 +350,8 @@ if (import.meta.main) {
   } else {
     const path = process.env.DEPLOYMENT_CONFIG;
     if (!path) throw new Error("DEPLOYMENT_CONFIG names no deployment configuration");
-    const config = JSON.parse(readFileSync(path, "utf8")) as { vars?: Record<string, string> };
-    config.vars = { ...config.vars, ...pins };
+    const config = JSON.parse(readFileSync(path, "utf8")) as { env?: Record<string, unknown> };
+    for (const [name, value] of Object.entries(pins)) config.env = { ...config.env, [name]: { type: "text", value } };
     writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
     const summary = Object.entries(pins).map(([name, value]) => `${name}: ${value}`).join("\n");
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Pinned releases:\n${summary}\n`);

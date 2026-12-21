@@ -14,6 +14,7 @@ const projectRoots = [
 const sourceExtensions = new Set([".ts", ".tsx", ".mts", ".cts", ".astro"]);
 const ignoredDirectories = new Set([
   ".git",
+  ".cloudflare",
   ".wrangler",
   "dist",
   "node_modules",

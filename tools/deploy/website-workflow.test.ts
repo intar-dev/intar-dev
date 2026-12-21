@@ -92,7 +92,7 @@ it("deploys when the merge queue moves main, after a CI run dispatched from main
 
 it("deploys each build that its CI lane uploaded, by the identity resolve checked", () => {
   for (const [lane, job, path] of [
-    ["web", deploy, "apps/web/dist"],
+    ["web", deploy, "apps/web/.cloudflare/output"],
     ["docs", docs, "docs/dist"],
   ] as const) {
     const upload = ci.jobs[lane]!.steps.at(-1)!;

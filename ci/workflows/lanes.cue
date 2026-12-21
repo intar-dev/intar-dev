@@ -93,8 +93,8 @@ lanes: {
 			"apps/web/.node-version",
 			"apps/web/public/_headers",
 			"apps/web/vitest.workers.config.ts",
-			"apps/web/wrangler.jsonc",
-			"apps/web/wrangler.local.jsonc",
+			"apps/web/cloudflare.config.ts",
+			"apps/web/workers/image-registry-cleanup/worker.config.ts",
 			"deploy/stargate/**",
 			"deploy/heliopolis/**",
 			"docs/public/_headers",
@@ -150,7 +150,7 @@ lanes: {
 		setup: [gha.#SetupRuntime, gha.#BunCache]
 		steps: ["install-js", "test.js", "build.js", "check-web-artifact"]
 		timeout: 30
-		dist: {path: "apps/web/dist", hidden: true, build: ["install-js", "build.js", "check-web-artifact"]}
+		dist: {path: "apps/web/.cloudflare/output", hidden: true, build: ["install-js", "build.js", "check-web-artifact"]}
 		inputs: [
 			".github/workflows/deploy.yml",
 			".github/actions/setup-runtime/**",
