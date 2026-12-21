@@ -6,27 +6,21 @@ import {
   rehearsalSeedStatements,
   runRehearsal,
   snapshotTables,
+  type TableSnapshot,
 } from "./rehearse-removal-migration";
-import { applyGeneratedMigrations } from "./apply-generated-migrations";
+import { applyGeneratedMigrations, generatedMigrationBatch } from "./apply-generated-migrations";
+import { hostReferences } from "./preserve-host-references";
 import type { D1Statement, D1StatementResult } from "./d1-rest-client";
 import { BunSqliteD1ReadClient } from "./generated-d1-schema";
 
-/** Every committed migration before the removal. */
-const BASELINE = 46;
-/** What production applied before this change: the migrations before the revision model's. */
-const BEFORE_REVISION_MODEL = 39;
-/** What production applied before 0053 dropped what approval, rollback and play left. */
-const BEFORE_DROPS = 53;
+/** What production had applied when this baseline was last moved. */
+const BASELINE = 58;
 
-describe("removal migration D1 rehearsal", () => {
-  test("seeds the post-wipe baseline: no run, no execution", () => {
-    const sql = rehearsalSeedStatements().map(({ sql: text }) => text).join("\n");
-    expect(sql).not.toContain("scenario_runs");
-    expect(sql).not.toContain("runtime_executions");
-    expect(sql).not.toContain("runtime_vms");
-    expect(sql).toContain("INSERT INTO vm_scenarios");
-    expect(sql).toContain("INSERT INTO image_builds");
-    expect(sql).not.toContain("DELETE FROM");
+describe("pending migration D1 rehearsal", () => {
+  test("seeds only the tables and columns the baseline has", () => {
+    expect(rehearsalSeedStatements(new Map([["organization", { columns: ["id", "name"] }]]))).toEqual([
+      { sql: "INSERT INTO organization (id, name) VALUES ('org-1', 'Org')" },
+    ]);
   });
 
   test("builds the exact committed prefix with the atomic applier", async () => {
@@ -57,7 +51,7 @@ describe("removal migration D1 rehearsal", () => {
     }
   });
 
-  test("keeps every surviving row byte for byte and drops only the retired tables", async () => {
+  test("keeps every seeded row byte for byte", async () => {
     const database = new Database(":memory:", { strict: true });
     database.exec("PRAGMA foreign_keys = ON");
     try {
@@ -65,136 +59,62 @@ describe("removal migration D1 rehearsal", () => {
         client: new PrefixWriteClient(database),
         appliedCount: BASELINE,
       });
-      // The removal migration, and the ones committed after it.
-      expect(evidence.appliedTags).toHaveLength(12);
+      expect(evidence.baselineTags).toHaveLength(BASELINE);
+      expect(evidence.appliedTags).toEqual(["0058_massive_excalibur"]);
       expect(evidence.appliedMigrationCount).toBe(evidence.committedMigrationCount);
       expect(evidence.foreignKeyViolations).toBe(0);
-      expect(evidence.droppedTables).toEqual([
-        "image_build_bundles",
-        "image_build_coordination_locks",
-        "image_builds",
-        "organization_entitlements",
-        "scenario_catalog_candidates",
-        "scenario_catalog_snapshots",
-        "scenario_run_probe_snapshots",
-        "vm_scenario_probes",
-        "vm_scenario_vms",
-        "vm_scenarios",
-      ]);
-      // Every seeded row outside the retired tables survives; holds are added
-      // after this baseline, so they are neither seeded nor dropped.
-      const retired = new Set([...evidence.droppedTables, "scenario_revision_holds"]);
-      const seeded = rehearsalSeedStatements().filter(
-        ({ sql }) => !retired.has(/^INSERT INTO (\w+)/u.exec(sql)?.[1] ?? ""),
+      expect(evidence.droppedTables).toEqual([]);
+      expect(evidence.preservedRows).toBe(rehearsalSeedStatements().length);
+    } finally {
+      database.close(false);
+    }
+  });
+
+  test("refuses a rebuild that cascades run data away", async () => {
+    for (const [table, lost] of [
+      ["scenario_runs", "course_unit_completions"],
+      ["runtime_executions", "host_resource_reservations"],
+      ["runtime_vms", "runtime_artifact_uploads"],
+      ["runtime_artifacts", "runtime_artifact_uploads"],
+      ["scenario_run_artifacts", "scenario_run_artifact_uploads"],
+    ] as const) {
+      const { client, before } = await seededDatabase();
+      try {
+        await client.batch(rebuildStatements(before, table).map((sql) => ({ sql })));
+        const after = await snapshotTables(client);
+        // The rebuilt table keeps its rows; the ones that reference it do not.
+        expect(after.get(table)?.rows).toHaveLength(1);
+        expect(() => comparePreservedTables(before, after)).toThrow(`changed the rows of ${lost}`);
+      } finally {
+        client.database.close(false);
+      }
+    }
+  });
+
+  test("keeps every host reference when a migration rebuilds agent_hosts", async () => {
+    const { client, before } = await seededDatabase();
+    try {
+      const references = client.database
+        .query(
+          "SELECT m.name || '.' || f.\"from\" AS reference FROM sqlite_schema m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND f.\"table\" = 'agent_hosts' ORDER BY reference",
+        )
+        .all() as Array<{ reference: string }>;
+      expect(hostReferences("next").map((reference) => reference.join(".")).sort()).toEqual(
+        references.map(({ reference }) => reference),
       );
-      expect(evidence.preservedRows).toBe(seeded.length);
-    } finally {
-      database.close(false);
-    }
-  });
-
-  test("rehearses from the baseline production serves before the revision model", async () => {
-    const database = new Database(":memory:", { strict: true });
-    database.exec("PRAGMA foreign_keys = ON");
-    try {
-      const evidence = await runRehearsal({
-        client: new PrefixWriteClient(database),
-        appliedCount: BEFORE_REVISION_MODEL,
-      });
-      expect(evidence.baselineTags).toHaveLength(BEFORE_REVISION_MODEL);
-      expect(evidence.appliedTags[0]).toBe("0039_dark_medusa");
-      expect(evidence.appliedMigrationCount).toBe(evidence.committedMigrationCount);
-      expect(evidence.foreignKeyViolations).toBe(0);
-      expect(evidence.droppedTables).toContain("vm_scenarios");
-      // The revision model's rows are not seeded into a baseline without its tables.
-      const seeded = rehearsalSeedStatements().map(({ sql }) => /^INSERT INTO (\w+)/u.exec(sql)?.[1]);
-      expect(seeded).toContain("scenarios");
-      expect(evidence.preservedRows).toBeGreaterThan(20);
-    } finally {
-      database.close(false);
-    }
-  });
-
-  test("applies on a post-wipe database with an empty runtime_vms", async () => {
-    const database = new Database(":memory:", { strict: true });
-    database.exec("PRAGMA foreign_keys = ON");
-    const client = new PrefixWriteClient(database);
-    try {
-      await applyBaselineMigrations(client, BASELINE);
-      const applied = await applyGeneratedMigrations(client);
-      expect(applied.appliedTags).toHaveLength(12);
-      const columns = database
-        .query("SELECT name FROM pragma_table_info('runtime_vms') ORDER BY cid")
-        .all() as Array<{ name: string }>;
-      const names = columns.map(({ name }) => name);
-      expect(names).toEqual(expect.arrayContaining(["image_digest", "spec_digest", "kino_digest"]));
-      expect(names).not.toContain("image_key_json");
-      expect(names).not.toContain("image_sha256");
-    } finally {
-      database.close(false);
-    }
-  });
-
-  test("fails and changes nothing when an execution and its VM survived the wipe", async () => {
-    const database = new Database(":memory:", { strict: true });
-    database.exec("PRAGMA foreign_keys = ON");
-    const client = new PrefixWriteClient(database);
-    try {
-      await applyBaselineMigrations(client, BASELINE);
-      await client.batch([
-        ...rehearsalSeedStatements(await snapshotTables(client)),
-        { sql: "INSERT INTO runtime_executions (id, user_id, host_id, domain_kind, domain_id, generation, state) VALUES ('run-1', 'user-1', 'host-1', 'scenario', 'run-1', 1, 'provisioning')" },
-        { sql: "INSERT INTO runtime_vms (id, execution_id, vm_id, ordinal, runtime_vm_name, image_key_json, image_sha256, cpu_millis, memory_mib, disk_mib) VALUES ('runtime-vm-1', 'run-1', 'vm-1', 0, 'server', '{}', '" + "a".repeat(64) + "', 1000, 1024, 4096)" },
-      ]);
-      const before = await snapshotTables(client);
-      // Before 0046 runtime_vms has no digest columns: the rebuild copies the
-      // quoted names as string literals, and the digest CHECK refuses the row.
-      await expect(applyGeneratedMigrations(client)).rejects.toThrow(/CHECK constraint failed/u);
+      await client.batch(generatedMigrationBatch({
+        tag: "next",
+        hash: "f".repeat(64),
+        folderMillis: 1,
+        statements: rebuildStatements(before, "agent_hosts"),
+      }));
       const after = await snapshotTables(client);
-      expect([...after.keys()]).toEqual([...before.keys()]);
-      // Every table keeps its definition and rows, the leftover ones included.
-      expect([...after].map(([name, table]) => [name, table.sql])).toEqual([...before].map(([name, table]) => [name, table.sql]));
-      expect(comparePreservedTables(before, after).droppedTables).toEqual([]);
-      expect(after.get("runtime_executions")?.rows).toHaveLength(1);
-      expect(after.get("runtime_vms")?.rows).toHaveLength(1);
+      expect([...after].map(([name, { rows }]) => [name, rows])).toEqual(
+        [...before].map(([name, { rows }]) => [name, rows]),
+      );
+      expect(client.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
-      database.close(false);
-    }
-  });
-
-  test("drops approval, rollback and play and keeps every row and reference of sources, scenarios and runs", async () => {
-    const database = new Database(":memory:", { strict: true });
-    database.exec("PRAGMA foreign_keys = ON");
-    const client = new PrefixWriteClient(database);
-    try {
-      await applyBaselineMigrations(client, BEFORE_DROPS);
-      await client.batch([
-        ...rehearsalSeedStatements(await snapshotTables(client)),
-        // Finished runs, one started from the play page, as production keeps them.
-        ...["course", "play"].map((source, index) => ({
-          sql: `INSERT INTO scenario_runs (run_id, user_id, host_id, scenario_id, scenario_name, title, tagline, briefing_markdown, objectives_json, difficulty, estimated_minutes, tags_json, hints_json, solution_markdown, vm_count, state, state_rank, state_json, completed_at, scenario_rev, launch_source, ref)
-            VALUES ('run-${index}', 'user-1', 'host-1', '${index ? "intar/played" : "intar/nginx"}', 'n', 'T', 't', 'b', '[]', 'easy', 5, '[]', '[]', 's', 1, 'completed', 9, '{}', 3, 'rev-1', '${source}', ${index ? "'ref-1'" : "NULL"})`,
-        })),
-      ]);
-      const before = await snapshotTables(client);
-      const applied = await applyGeneratedMigrations(client);
-      expect(applied.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_careful_tomas", "0056_fuzzy_black_tarantula", "0057_supreme_madame_masque"]);
-      const after = await snapshotTables(client);
-      const evidence = comparePreservedTables(before, after);
-      expect(evidence.droppedTables).toEqual(["organization_entitlements", "scenario_revision_holds"]);
-      expect(after.get("scenario_sources")?.columns).not.toContain("promotion");
-      expect(after.get("scenario_sources")?.columns).not.toContain("promotion_after");
-      expect(after.get("scenarios")?.columns).not.toContain("play");
-      expect(after.get("scenarios")?.rows).toHaveLength(2);
-      expect(after.get("scenario_revisions")?.rows).toHaveLength(2);
-      expect(after.get("scenario_runs")?.rows).toHaveLength(2);
-      expect(database.query("SELECT launch_source, ref FROM scenario_runs ORDER BY run_id").all()).toEqual([
-        { launch_source: "course", ref: null },
-        { launch_source: "play", ref: "ref-1" },
-      ]);
-      expect(database.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    } finally {
-      database.close(false);
+      client.database.close(false);
     }
   });
 
@@ -217,19 +137,6 @@ describe("removal migration D1 rehearsal", () => {
     expect(() => comparePreservedTables(before, new Map([["t", { ...table, sql: "CREATE TABLE t ( a )" }]]))).toThrow(/definition of t/u);
     expect(() => comparePreservedTables(before, new Map([["t", { ...table, columns: ["b"] }]]))).toThrow(/dropped a column of t/u);
     expect(() => comparePreservedTables(before, new Map([["t", table], ["u", table]]))).toThrow(/new table u/u);
-    // Only the columns DROPPED_COLUMNS names may go, and only from their table.
-    const source = { sql: "CREATE TABLE scenario_sources (a, promotion)", columns: ["a", "promotion"], rows: [["'x'", "'manual'"]] };
-    const dropped = { sql: "CREATE TABLE scenario_sources (a)", columns: ["a"], rows: [["'x'"]] };
-    expect(comparePreservedTables(new Map([["scenario_sources", source]]), new Map([["scenario_sources", dropped]])).preservedRows).toBe(1);
-    expect(() => comparePreservedTables(new Map([["scenario_sources", source]]), new Map([["scenario_sources", { ...dropped, rows: [["'y'"]] }]]))).toThrow(/rows of scenario_sources/u);
-    expect(() => comparePreservedTables(new Map([["scenarios", source]]), new Map([["scenarios", dropped]]))).toThrow(/dropped a column of scenarios/u);
-    // A redefined table may change its definition, never its columns or
-    // rows: 0056 lets workshop_grants.organization_id be null.
-    const grants = { sql: "CREATE TABLE workshop_grants (a NOT NULL)", columns: ["a"], rows: [["'x'"]] };
-    const nullable = { ...grants, sql: "CREATE TABLE \"workshop_grants\" (a)" };
-    expect(comparePreservedTables(new Map([["workshop_grants", grants]]), new Map([["workshop_grants", nullable]])).preservedRows).toBe(1);
-    expect(() => comparePreservedTables(new Map([["workshop_grants", grants]]), new Map([["workshop_grants", { ...nullable, rows: [] }]]))).toThrow(/rows of workshop_grants/u);
-    expect(() => comparePreservedTables(new Map([["workshop_grants", grants]]), new Map([["workshop_grants", { ...nullable, columns: ["b"] }]]))).toThrow(/dropped a column of workshop_grants/u);
     // An added column and an empty added table are what the additive migrations do.
     const added = { sql: "CREATE TABLE t (a, b)", columns: ["a", "b"], rows: [["'x'", "NULL"]] };
     const empty = { sql: "CREATE TABLE u (c)", columns: ["c"], rows: [] };
@@ -240,6 +147,32 @@ describe("removal migration D1 rehearsal", () => {
     });
   });
 });
+
+/** A database at the committed schema that holds the rehearsal's rows. */
+async function seededDatabase() {
+  const database = new Database(":memory:", { strict: true });
+  database.exec("PRAGMA foreign_keys = ON");
+  const client = new PrefixWriteClient(database);
+  await applyBaselineMigrations(client, BASELINE);
+  await applyGeneratedMigrations(client);
+  await client.batch(rehearsalSeedStatements());
+  return { client, before: await snapshotTables(client) };
+}
+
+/** The statements Drizzle Kit generates to rebuild a table. */
+function rebuildStatements(tables: ReadonlyMap<string, TableSnapshot>, name: string): string[] {
+  const create = tables.get(name)!.sql
+    .replace(new RegExp(`^CREATE TABLE [\`"]${name}[\`"]`, "u"), `CREATE TABLE \`__new_${name}\``)
+    .replaceAll(`"${name}".`, "");
+  return [
+    "PRAGMA foreign_keys=OFF;",
+    create,
+    `INSERT INTO \`__new_${name}\` SELECT * FROM \`${name}\`;`,
+    `DROP TABLE \`${name}\`;`,
+    `ALTER TABLE \`__new_${name}\` RENAME TO \`${name}\`;`,
+    "PRAGMA foreign_keys=ON;",
+  ];
+}
 
 /** A write client that applies a batch in one transaction. */
 class PrefixWriteClient extends BunSqliteD1ReadClient {

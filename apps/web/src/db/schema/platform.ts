@@ -93,7 +93,6 @@ export const hostDesiredState = sqliteTable(
     createdAt: integer("created_at").default(nowMsDefault).notNull(),
     updatedAt: integer("updated_at").default(nowMsDefault).notNull(),
   },
-  (table) => [index("host_desired_state_version_idx").on(table.version)],
 );
 
 export const hostActualState = sqliteTable(
@@ -108,12 +107,6 @@ export const hostActualState = sqliteTable(
     createdAt: integer("created_at").default(nowMsDefault).notNull(),
     updatedAt: integer("updated_at").default(nowMsDefault).notNull(),
   },
-  (table) => [
-    index("host_actual_state_applied_version_idx").on(
-      table.appliedDesiredVersion,
-    ),
-    index("host_actual_state_observed_idx").on(table.observedAt),
-  ],
 );
 
 export const hostCpuReservations = sqliteTable(

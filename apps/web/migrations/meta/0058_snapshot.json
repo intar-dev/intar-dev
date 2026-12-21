@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "05d77cdc-0326-4ebb-940c-5f93b92280d5",
-  "prevId": "1e5a17c4-cd5b-4708-971d-b9214064eb2a",
+  "id": "58faccdb-7cc9-4ca7-9058-beb8526976e4",
+  "prevId": "05d77cdc-0326-4ebb-940c-5f93b92280d5",
   "tables": {
     "access_events": {
       "name": "access_events",
@@ -1124,22 +1124,7 @@
           "default": "(cast(unixepoch('subsecond') * 1000 as integer))"
         }
       },
-      "indexes": {
-        "host_actual_state_applied_version_idx": {
-          "name": "host_actual_state_applied_version_idx",
-          "columns": [
-            "applied_desired_version"
-          ],
-          "isUnique": false
-        },
-        "host_actual_state_observed_idx": {
-          "name": "host_actual_state_observed_idx",
-          "columns": [
-            "observed_at"
-          ],
-          "isUnique": false
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "host_actual_state_host_id_agent_hosts_id_fk": {
           "name": "host_actual_state_host_id_agent_hosts_id_fk",
@@ -1301,15 +1286,7 @@
           "default": "(cast(unixepoch('subsecond') * 1000 as integer))"
         }
       },
-      "indexes": {
-        "host_desired_state_version_idx": {
-          "name": "host_desired_state_version_idx",
-          "columns": [
-            "version"
-          ],
-          "isUnique": false
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "host_desired_state_host_id_agent_hosts_id_fk": {
           "name": "host_desired_state_host_id_agent_hosts_id_fk",

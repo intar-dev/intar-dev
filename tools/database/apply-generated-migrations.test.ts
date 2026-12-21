@@ -74,6 +74,7 @@ describe("generated migration apply", () => {
         "0055_careful_tomas",
         "0056_fuzzy_black_tarantula",
         "0057_supreme_madame_masque",
+        "0058_massive_excalibur",
       ]);
     } finally {
       fixture.database.close(false);
@@ -86,7 +87,7 @@ describe("generated migration apply", () => {
       const client = fixture.client;
       // Populated production-shaped data: a live run and its execution. A
       // runtime VM row is not kept: the epoch removal refuses one, because the
-      // old row has no image digests (rehearse-removal-migration.test.ts).
+      // old row has no image digests.
       client.database
         .query(
           "INSERT INTO user (id, name, email) VALUES ('u1', 'User', 'u@example.test')",
@@ -152,6 +153,7 @@ describe("generated migration apply", () => {
         "0055_careful_tomas",
         "0056_fuzzy_black_tarantula",
         "0057_supreme_madame_masque",
+        "0058_massive_excalibur",
       ]);
 
       const evidence = await applyGeneratedMigrations(client);
