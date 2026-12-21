@@ -198,6 +198,8 @@ test("a revisit to the hosts page shows cached rows and refreshes quietly", asyn
 
   await page.getByRole("link", { name: "Scenarios", exact: true }).click();
   await expect(page).toHaveURL(/\/admin\/scenarios$/);
+  // The URL changes before the lazy page does: wait until the hosts page is gone.
+  await expect(page.locator("article", { hasText: "agent-eu-1" })).toHaveCount(0);
 
   // The refresh is slow: the cached rows must not wait for it.
   let refreshRequests = 0;

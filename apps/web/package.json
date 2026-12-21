@@ -11,7 +11,6 @@
     "dev": "astro dev",
     "build": "bun run types:cf:check && bun run types:cf:cleanup:check && astro sync && tsc --noEmit && astro build",
     "build:deploy": "astro build",
-    "ui:bundle:check": "bun scripts/check-ui-bundle.ts",
     "test": "vitest run && vitest run --config vitest.workers.config.ts",
     "test:node": "vitest run",
     "test:workers": "vitest run --config vitest.workers.config.ts",
