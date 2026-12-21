@@ -1,5 +1,5 @@
 import { HOST_STATE_REPORT_SCHEMA_VERSION } from "@/generated/constants";
-import { and, eq, exists, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import {
   hostActualState,
@@ -8,19 +8,6 @@ import {
   hostResourceReservations,
   scenarioRuns,
 } from "@/db/schema";
-import {
-  RUN_PHASE_ORDER,
-  recomputeRunState,
-  type RunStateDocument,
-} from "@/lib/run-state";
-import {
-  drizzleQueryToD1Statement,
-  executeScenarioRunRuntimeProjection,
-} from "@/lib/runtime-executions";
-
-type RuntimeD1Database = DrizzleD1Database & { $client: D1Database };
-
-export const HOST_CPU_RESERVATION_TTL_MS = 60_000;
 
 export interface HostCpuReservationCapacity {
   schedulableCpuMillis: number;
@@ -58,95 +45,27 @@ export function cpuReservationForVms(
   return cpuMillis;
 }
 
-
-export async function commitHostCpuReservation(
-  db: DrizzleD1Database,
-  input: { hostId: string; runId: string; nowUnixMs: number },
-): Promise<boolean> {
-  const updated = await db
-    .update(hostCpuReservations)
-    .set({
-      state: "committed",
-      expiresAt: null,
-      updatedAt: input.nowUnixMs,
-    })
-    .where(
-      and(
-        eq(hostCpuReservations.hostId, input.hostId),
-        eq(hostCpuReservations.runId, input.runId),
-      ),
-    )
-    .returning({ runId: hostCpuReservations.runId });
-  return updated.length > 0;
-}
-
-export async function rollbackPendingHostCpuReservation(
-  db: DrizzleD1Database,
-  input: { hostId: string; runId: string; nowUnixMs?: number },
-): Promise<boolean> {
-  const nowUnixMs = input.nowUnixMs ?? Date.now();
-  const [deleted] = await db.batch([
-    db
-      .delete(hostCpuReservations)
-      .where(
-        and(
-          eq(hostCpuReservations.hostId, input.hostId),
-          eq(hostCpuReservations.runId, input.runId),
-          eq(hostCpuReservations.state, "pending"),
-        ),
-      )
-      .returning({ runId: hostCpuReservations.runId }),
-    db
-      .update(hostResourceReservations)
-      .set({
-        state: "released",
-        releasedAt: nowUnixMs,
-        updatedAt: nowUnixMs,
-      })
-      .where(
-        and(
-          eq(hostResourceReservations.executionId, input.runId),
-          eq(hostResourceReservations.hostId, input.hostId),
-          eq(hostResourceReservations.state, "pending"),
-        ),
-      ),
-  ]);
-  return deleted.length > 0;
-}
-
 export async function reconcileHostCpuReservations(
-  db: RuntimeD1Database,
+  db: DrizzleD1Database,
   hostId: string,
   nowUnixMs: number,
-): Promise<{
-  committedRunIds: string[];
-  expiredRunIds: string[];
-  releasedRunIds: string[];
-}> {
+): Promise<{ releasedRunIds: string[] }> {
   const reservations = await db
     .select()
     .from(hostCpuReservations)
     .where(eq(hostCpuReservations.hostId, hostId));
   if (!reservations.length) {
-    return {
-      committedRunIds: [],
-      expiredRunIds: [],
-      releasedRunIds: [],
-    };
+    return { releasedRunIds: [] };
   }
 
   const runRows = await db
     .select({
       runId: scenarioRuns.runId,
-      hostId: scenarioRuns.hostId,
       activeKey: scenarioRuns.activeKey,
       deleteRequestedAt: scenarioRuns.deleteRequestedAt,
       completedAt: scenarioRuns.completedAt,
       failedAt: scenarioRuns.failedAt,
-      vmCount: scenarioRuns.vmCount,
-      stateJson: scenarioRuns.stateJson,
       runtimeExecutionId: scenarioRuns.runtimeExecutionId,
-      updatedAt: scenarioRuns.updatedAt,
     })
     .from(scenarioRuns)
     .where(
@@ -156,91 +75,11 @@ export async function reconcileHostCpuReservations(
       ),
     );
   const runById = new Map(runRows.map((run) => [run.runId, run]));
-  const committedRunIds: string[] = [];
-  const expiredRunIds: string[] = [];
-
-  const loadDesiredState = async () => {
-    const [row] = await db
-      .select({
-        version: hostDesiredState.version,
-        docJson: hostDesiredState.docJson,
-      })
-      .from(hostDesiredState)
-      .where(eq(hostDesiredState.hostId, hostId))
-      .limit(1);
-    return row;
-  };
-  let desiredRow = await loadDesiredState();
-
-  for (const reservation of reservations) {
-    if (reservation.state !== "pending") {
-      continue;
-    }
-    const run = runById.get(reservation.runId);
-    if (
-      run?.hostId === hostId &&
-      pendingRunHasDurableDesiredVms({
-        run,
-        reservation,
-        desired: desiredRow?.docJson,
-      })
-    ) {
-      await commitHostCpuReservation(db, {
-        hostId,
-        runId: reservation.runId,
-        nowUnixMs,
-      });
-      await syncScenarioRuntimeResourceReservation(db, {
-        executionId: run.runtimeExecutionId ?? reservation.runId,
-        hostId,
-        cpuMillis: reservation.cpuMillis,
-        state: "committed",
-        nowUnixMs,
-      });
-      committedRunIds.push(reservation.runId);
-      continue;
-    }
-    if (reservation.expiresAt !== null && reservation.expiresAt <= nowUnixMs) {
-      if (
-        run?.hostId === hostId &&
-        run.activeKey !== null &&
-        run.completedAt === null &&
-        run.failedAt === null
-      ) {
-        const disposition = await failExpiredUndispatchedRun(db, {
-          hostId,
-          runId: reservation.runId,
-          cpuMillis: reservation.cpuMillis,
-          nowUnixMs,
-        });
-        if (disposition === "durable") {
-          await commitHostCpuReservation(db, {
-            hostId,
-            runId: reservation.runId,
-            nowUnixMs,
-          });
-          await syncScenarioRuntimeResourceReservation(db, {
-            executionId: run.runtimeExecutionId ?? reservation.runId,
-            hostId,
-            cpuMillis: reservation.cpuMillis,
-            state: "committed",
-            nowUnixMs,
-          });
-          committedRunIds.push(reservation.runId);
-          desiredRow = await loadDesiredState();
-          continue;
-        }
-      }
-      await rollbackPendingHostCpuReservation(db, {
-        hostId,
-        runId: reservation.runId,
-        nowUnixMs,
-      });
-      expiredRunIds.push(reservation.runId);
-    }
-  }
-
-  desiredRow = await loadDesiredState();
+  const [desiredRow] = await db
+    .select({ docJson: hostDesiredState.docJson })
+    .from(hostDesiredState)
+    .where(eq(hostDesiredState.hostId, hostId))
+    .limit(1);
   const [actualRow] = await db
     .select({
       appliedDesiredVersion: hostActualState.appliedDesiredVersion,
@@ -257,16 +96,7 @@ export async function reconcileHostCpuReservations(
     actualRow.appliedDesiredVersion >= desired.version;
   const releasedRunIds: string[] = [];
 
-  // Reload after crash recovery may have committed a pending row above.
-  // HostRuntimeDO holds its per-host CPU lock throughout reconciliation.
-  const reconciledReservations = await db
-    .select()
-    .from(hostCpuReservations)
-    .where(eq(hostCpuReservations.hostId, hostId));
-  for (const reservation of reconciledReservations) {
-    if (reservation.state !== "committed") {
-      continue;
-    }
+  for (const reservation of reservations) {
     const run = runById.get(reservation.runId);
     const terminalOrDeleting =
       !run ||
@@ -326,16 +156,11 @@ export async function reconcileHostCpuReservations(
       executionId: run?.runtimeExecutionId ?? reservation.runId,
       hostId,
       cpuMillis: reservation.cpuMillis,
-      state: "committed",
       nowUnixMs,
     });
   }
 
-  return {
-    committedRunIds,
-    expiredRunIds,
-    releasedRunIds,
-  };
+  return { releasedRunIds };
 }
 
 async function syncScenarioRuntimeResourceReservation(
@@ -343,37 +168,16 @@ async function syncScenarioRuntimeResourceReservation(
   input: {
     executionId: string;
     hostId: string;
-    cpuMillis?: number;
-    state?: "committed" | "released";
+    cpuMillis: number;
     nowUnixMs: number;
   },
 ): Promise<void> {
-  if (input.state === "released") {
-    await db
-      .update(hostResourceReservations)
-      .set({
-        state: "released",
-        releasedAt: input.nowUnixMs,
-        updatedAt: input.nowUnixMs,
-      })
-      .where(
-        and(
-          eq(hostResourceReservations.executionId, input.executionId),
-          eq(hostResourceReservations.hostId, input.hostId),
-          inArray(hostResourceReservations.state, ["pending", "committed"]),
-        ),
-      );
-    return;
-  }
   await db
     .update(hostResourceReservations)
     .set({
-      ...(input.cpuMillis === undefined
-        ? {}
-        : { cpuMillis: input.cpuMillis }),
-      ...(input.state === "committed"
-        ? { state: "committed" as const, expiresAt: null }
-        : {}),
+      cpuMillis: input.cpuMillis,
+      state: "committed",
+      expiresAt: null,
       updatedAt: input.nowUnixMs,
     })
     .where(
@@ -383,246 +187,6 @@ async function syncScenarioRuntimeResourceReservation(
         inArray(hostResourceReservations.state, ["pending", "committed"]),
       ),
     );
-}
-
-function pendingRunHasDurableDesiredVms(input: {
-  run: { runId: string; vmCount: number; stateJson: string };
-  reservation: { cpuMillis: number };
-  desired: typeof hostDesiredState.$inferSelect.docJson | undefined;
-}): boolean {
-  if (!input.desired || input.run.vmCount <= 0) {
-    return false;
-  }
-  let projected: unknown;
-  try {
-    projected = JSON.parse(input.run.stateJson) as unknown;
-  } catch {
-    return false;
-  }
-  if (!isRecord(projected) || !Array.isArray(projected.vms)) {
-    return false;
-  }
-  const projectedNames = new Set<string>();
-  for (const vm of projected.vms) {
-    if (!isRecord(vm)) return false;
-    const vmName = readNonEmptyString(vm.runtimeVmName);
-    if (!vmName || projectedNames.has(vmName)) return false;
-    projectedNames.add(vmName);
-  }
-  if (projectedNames.size !== input.run.vmCount) {
-    return false;
-  }
-
-  const desiredVms = input.desired.vms.filter(
-    (vm) => vm.run_id === input.run.runId && vm.desired_phase === "running",
-  );
-  if (desiredVms.length !== input.run.vmCount) {
-    return false;
-  }
-  let cpuMillis = 0;
-  const desiredNames = new Set<string>();
-  for (const vm of desiredVms) {
-    if (
-      !projectedNames.has(vm.vm_id) ||
-      desiredNames.has(vm.vm_id) ||
-      !Number.isSafeInteger(vm.cpu_millis) ||
-      vm.cpu_millis <= 0
-    ) {
-      return false;
-    }
-    desiredNames.add(vm.vm_id);
-    cpuMillis += vm.cpu_millis;
-    if (!Number.isSafeInteger(cpuMillis)) return false;
-  }
-  return cpuMillis === input.reservation.cpuMillis;
-}
-
-async function failExpiredUndispatchedRun(
-  db: RuntimeD1Database,
-  input: {
-    hostId: string;
-    runId: string;
-    cpuMillis: number;
-    nowUnixMs: number;
-  },
-): Promise<"failed" | "terminal" | "durable"> {
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const [run] = await db
-      .select({
-        runId: scenarioRuns.runId,
-        hostId: scenarioRuns.hostId,
-        activeKey: scenarioRuns.activeKey,
-        deleteRequestedAt: scenarioRuns.deleteRequestedAt,
-        completedAt: scenarioRuns.completedAt,
-        failedAt: scenarioRuns.failedAt,
-        vmCount: scenarioRuns.vmCount,
-        stateJson: scenarioRuns.stateJson,
-        updatedAt: scenarioRuns.updatedAt,
-      })
-      .from(scenarioRuns)
-      .where(eq(scenarioRuns.runId, input.runId))
-      .limit(1);
-    if (
-      !run ||
-      run.hostId !== input.hostId ||
-      run.activeKey === null ||
-      run.completedAt !== null ||
-      run.failedAt !== null
-    ) {
-      return "terminal";
-    }
-    const [desiredRow] = await db
-      .select({
-        version: hostDesiredState.version,
-        docJson: hostDesiredState.docJson,
-      })
-      .from(hostDesiredState)
-      .where(eq(hostDesiredState.hostId, input.hostId))
-      .limit(1);
-    if (
-      pendingRunHasDurableDesiredVms({
-        run,
-        reservation: { cpuMillis: input.cpuMillis },
-        desired: desiredRow?.docJson,
-      })
-    ) {
-      return "durable";
-    }
-
-    const reason =
-      "Boot admission expired before durable desired-state dispatch completed.";
-    const failedStateJson = failedUndispatchedRunStateJson(
-      run.stateJson,
-      reason,
-      input.nowUnixMs,
-    );
-    const desiredVersionFence = desiredRow
-      ? exists(
-          db
-            .select({ hostId: hostDesiredState.hostId })
-            .from(hostDesiredState)
-            .where(
-              and(
-                eq(hostDesiredState.hostId, input.hostId),
-                eq(hostDesiredState.version, desiredRow.version),
-              ),
-            ),
-        )
-      : undefined;
-    const updatedAt = Math.max(input.nowUnixMs, run.updatedAt + 1);
-    const mutation = db
-      .update(scenarioRuns)
-      .set({
-        state: "failed",
-        stateRank: RUN_PHASE_ORDER.failed,
-        stateJson: failedStateJson,
-        activeKey:
-          run.deleteRequestedAt === null ? null : run.activeKey,
-        failedAt: updatedAt,
-        archiveEnteredAt: sql<number>`coalesce(${scenarioRuns.archiveEnteredAt}, ${updatedAt})`,
-        updatedAt,
-      })
-      .where(
-        and(
-          eq(scenarioRuns.runId, input.runId),
-          eq(scenarioRuns.hostId, input.hostId),
-          eq(scenarioRuns.updatedAt, run.updatedAt),
-          isNull(scenarioRuns.completedAt),
-          isNull(scenarioRuns.failedAt),
-          desiredVersionFence,
-        ),
-      )
-      .returning({ runId: scenarioRuns.runId });
-    const [updatedResult] = await executeScenarioRunRuntimeProjection({
-      d1: db.$client,
-      runId: input.runId,
-      statements: [drizzleQueryToD1Statement(db.$client, mutation)],
-      mode: "update",
-    });
-    const updated = updatedResult?.results ?? [];
-    if (updated.length > 0) {
-      return "failed";
-    }
-  }
-  throw new Error(
-    `expired undispatched run ${input.runId} could not be fenced for recovery`,
-  );
-}
-
-function failedUndispatchedRunStateJson(
-  stateJson: string,
-  reason: string,
-  nowUnixMs: number,
-): string {
-  try {
-    const current = JSON.parse(stateJson) as RunStateDocument;
-    if (!current || !Array.isArray(current.vms)) return stateJson;
-    const failed = recomputeRunState({
-      ...current,
-      phase: "failed",
-      phaseDetail: reason,
-      vms: current.vms.map((vm) => ({
-        ...vm,
-        phase: "failed",
-        phaseDetail: reason,
-        terminalPhase: "failed",
-        terminalReason: reason,
-        terminalObservedAt: nowUnixMs,
-        provisioning: {
-          ...vm.provisioning,
-          status: "failed",
-          error: reason,
-        },
-      })),
-    });
-    return JSON.stringify(failed);
-  } catch {
-    return stateJson;
-  }
-}
-
-export async function nextPendingHostCpuReservationExpiry(
-  db: DrizzleD1Database,
-  hostId: string,
-): Promise<number | null> {
-  const rows = await db
-    .select({ expiresAt: hostCpuReservations.expiresAt })
-    .from(hostCpuReservations)
-    .where(
-      and(
-        eq(hostCpuReservations.hostId, hostId),
-        eq(hostCpuReservations.state, "pending"),
-      ),
-    );
-  return (
-    rows
-      .map((row) => row.expiresAt)
-      .filter((value): value is number => value !== null)
-      .sort((left, right) => left - right)[0] ?? null
-  );
-}
-
-export async function loadHostCpuReservationCapacity(
-  db: DrizzleD1Database,
-  hostId: string,
-): Promise<HostCpuReservationCapacity | null> {
-  const [actual] = await db
-    .select({ reportJson: hostActualState.reportJson })
-    .from(hostActualState)
-    .where(eq(hostActualState.hostId, hostId))
-    .limit(1);
-  const reservations = await db
-    .select({
-      runId: hostCpuReservations.runId,
-      cpuMillis: hostCpuReservations.cpuMillis,
-      state: hostCpuReservations.state,
-    })
-    .from(hostCpuReservations)
-    .where(eq(hostCpuReservations.hostId, hostId));
-  return hostCpuReservationCapacityFromSnapshot(
-    actual?.reportJson,
-    reservations,
-  );
 }
 
 export function hostCpuReservationCapacityFromSnapshot(
@@ -811,12 +375,6 @@ function readNonNegativeInteger(value: unknown): number | null {
 function readPositiveInteger(value: unknown): number | null {
   const integer = readNonNegativeInteger(value);
   return integer !== null && integer > 0 ? integer : null;
-}
-
-function readNonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0
-    ? value.trim()
-    : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

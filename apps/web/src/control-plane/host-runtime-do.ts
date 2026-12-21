@@ -10,6 +10,7 @@ import { notifyRunStatusListeners } from "./host-runtime-do/run-status-fanout";
 import { traceOperation } from "@/lib/tracing";
 import {
   DESIRED_VERSION_LAG_REPUSH_AFTER_MS,
+  HOST_BUILD_MAINTENANCE_INTERVAL_MS,
   RUNTIME_LEASE_CLEANUP_RETRY_MS,
   HOST_HELLO_TIMEOUT_MS,
   MAX_PENDING_HOST_SOCKETS,
@@ -150,7 +151,19 @@ export class HostRuntimeDO extends HostRuntimeBase {
       return;
     }
 
-    await traceOperation("host.reconcile", () => this.reconcileHost(hostId), { "intar.host.id": hostId });
+    try {
+      await traceOperation("host.reconcile", () => this.reconcileHost(hostId), { "intar.host.id": hostId });
+    } catch (error) {
+      console.error(JSON.stringify({
+        message: "host reconcile failed",
+        hostId,
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      // The platform retries a throwing alarm only a few times, and then
+      // nothing would expire a disconnected host's leases.
+      if (await this.hostIsDeleted(hostId)) await this.armNextAlarm(null);
+      else await this.scheduleAlarmNoLaterThan(Date.now() + RUNTIME_LEASE_CLEANUP_RETRY_MS);
+    }
   }
 
   override async webSocketMessage(
@@ -1227,12 +1240,17 @@ export class HostRuntimeDO extends HostRuntimeBase {
     };
   }
 
-  private async reconcileHost(
-    hostId: string,
-    options?: {
-      reconcileCpuReservations?: boolean;
-    },
-  ): Promise<void> {
+  /** False when D1 cannot tell, so a failed read never drops the alarm. */
+  private async hostIsDeleted(hostId: string): Promise<boolean> {
+    try {
+      const host = await this.env.DB.prepare("SELECT 1 FROM agent_hosts WHERE id = ?").bind(hostId).first();
+      return host === null;
+    } catch {
+      return false;
+    }
+  }
+
+  private async reconcileHost(hostId: string): Promise<void> {
     const now = Date.now();
     const db = drizzle(this.env.DB);
     const requestsAtStart = this.reconcileRequests;
@@ -1250,7 +1268,16 @@ export class HostRuntimeDO extends HostRuntimeBase {
         error: error instanceof Error ? error.message : String(error),
       }));
     }
-    await maintainMachineBuilds(this.env, hostId, now);
+    try {
+      await maintainMachineBuilds(this.env, hostId, now);
+    } catch (error) {
+      console.error(JSON.stringify({
+        message: "machine build maintenance failed",
+        hostId,
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      await this.scheduleAlarmNoLaterThan(now + HOST_BUILD_MAINTENANCE_INTERVAL_MS);
+    }
     const expiredLeases = await expireOverdueRunLeases(hostId, now, { db, wakeHostRuntime: false });
     for (const expired of expiredLeases.updatedRunRevisions) {
       this.scheduleRunStatusInvalidation({
@@ -1267,12 +1294,9 @@ export class HostRuntimeDO extends HostRuntimeBase {
         revision: expired.revision,
       });
     }
-    if (options?.reconcileCpuReservations !== false) {
-      const reservations = await this.withCpuReservationLock(() =>
-        reconcileHostCpuReservations(db, hostId, now),
-      );
-      this.scheduleRunStatusRefresh(hostId, reservations.expiredRunIds);
-    }
+    await this.withCpuReservationLock(() =>
+      reconcileHostCpuReservations(db, hostId, now),
+    );
     // Terminal attach retries ride the reconcile path because the runtime
     // mirror row is the durable work marker: a target that is recorded but
     // not yet marked attached is re-sent, and the gateway treats a repeat
@@ -1301,9 +1325,9 @@ export class HostRuntimeDO extends HostRuntimeBase {
   private async dispatchDesiredStateToActiveSocket(hostId: string, now: number): Promise<void> {
     const activeSocket = await this.findActiveSocket(hostId);
     if (!activeSocket?.attachment.bridgeProtocol) return;
-    const lag = await this.loadDesiredVersionLag(hostId, now);
+    const lagging = await this.isDesiredVersionLagging(hostId);
     const shouldRepushLaggingVersion =
-      lag.lagging &&
+      lagging &&
       (activeSocket.attachment.lastDesiredDispatchAtMs === null ||
         now - activeSocket.attachment.lastDesiredDispatchAtMs >
           DESIRED_VERSION_LAG_REPUSH_AFTER_MS);

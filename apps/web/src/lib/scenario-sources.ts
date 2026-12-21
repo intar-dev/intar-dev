@@ -3,7 +3,6 @@
 // about where a repository may publish.
 import { env } from "cloudflare:workers";
 import { and, desc, eq, exists, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
-import { assertCutoverNotWiped, CUTOVER_WIPED_SQL } from "@/lib/run-admission-gate";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import {
@@ -1369,9 +1368,6 @@ export async function acceptScenarioSourceUpload(
   // A validate-only result has nothing left to do once it is claimed.
   const claimState = purpose === "validate" ? "validated" : "ingesting";
 
-  // Before staging: nothing lands in the wiped tables or the bucket. The
-  // claim's own predicate covers a wipe that starts after this read.
-  await assertCutoverNotWiped(workerEnv.DB);
   const staged = stagedSourceObjectPrefix(scope.key, rev, purpose);
   await Promise.all(
     files.map(([name, body, contentType]) =>
@@ -1401,7 +1397,7 @@ export async function acceptScenarioSourceUpload(
               rev, via, state, created_at, updated_at)
             SELECT ${createAppId()}, ${scope.key}, ${purpose}, ${input.sha},
               ${rev}, 'push', ${claimState}, ${now}, ${now}
-            WHERE ${headIsRev} AND NOT ${sql.raw(CUTOVER_WIPED_SQL)}
+            WHERE ${headIsRev}
             ON CONFLICT (scope_key, rev, purpose) DO UPDATE SET
               state = ${claimState}, via = 'push', attempt = attempt + 1,
               detail = NULL, diagnostics_json = NULL,

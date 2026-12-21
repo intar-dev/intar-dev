@@ -5,7 +5,6 @@ import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { beforeEach, describe, expect, it } from "vitest";
 import { agentHosts, scenarioRuns, user } from "@/db/schema";
-import { deleteAgentHostPreservingHistory } from "@/lib/agent-host-deletion";
 import { resetD1Database } from "@/test/d1-migrations";
 
 describe("scenario host history", () => {
@@ -49,11 +48,8 @@ describe("scenario host history", () => {
     });
 
     await expect(
-      deleteAgentHostPreservingHistory(db, {
-        hostId: "host-history",
-        userId: "user-history",
-      }),
-    ).resolves.toBe(false);
+      env.DB.prepare("DELETE FROM agent_hosts WHERE id = 'host-history'").run(),
+    ).rejects.toThrow("FOREIGN KEY constraint failed");
     await expect(
       db.select().from(agentHosts).where(eq(agentHosts.id, "host-history")),
     ).resolves.toHaveLength(1);

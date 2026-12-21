@@ -1,5 +1,6 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
+import { jwtVerify, SignJWT } from "jose";
 import { agentBootstrapTokens, agentHosts, user } from "@/db/schema";
 import { BRIDGE_PROTOCOL_VERSION_9 } from "@/generated/constants";
 import { createAppId } from "@/lib/id";
@@ -18,7 +19,6 @@ const hostOwnerActive = sql<number>`EXISTS (SELECT 1 FROM ${user}
 const JWT_TTL_SECONDS = 15 * 60;
 const MIN_AGENT_JWT_SECRET_BYTES = 32;
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 interface BootstrapRequest {
   hostId: string;
@@ -456,24 +456,10 @@ export async function sha256Hex(value: string): Promise<string> {
     .join("");
 }
 
-async function signJwt(payload: JwtPayload, secret: string): Promise<string> {
-  const header = { alg: "HS256", typ: "JWT" };
-  const encodedHeader = base64UrlEncode(
-    textEncoder.encode(JSON.stringify(header)),
-  );
-  const encodedPayload = base64UrlEncode(
-    textEncoder.encode(JSON.stringify(payload)),
-  );
-  const signingInput = `${encodedHeader}.${encodedPayload}`;
-
-  const key = await importHmacKey(secret);
-  const signature = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    textEncoder.encode(signingInput),
-  );
-
-  return `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
+function signJwt(payload: JwtPayload, secret: string): Promise<string> {
+  return new SignJWT({ ...payload })
+    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+    .sign(textEncoder.encode(secret));
 }
 
 async function verifyJwt(
@@ -482,40 +468,24 @@ async function verifyJwt(
   expectedIssuer: string,
   expectedAudience: string,
 ): Promise<JwtPayload | null> {
-  const [encodedHeader, encodedPayload, encodedSignature] = token.split(".");
-  if (!encodedHeader || !encodedPayload || !encodedSignature) return null;
-
-  const headerBytes = base64UrlDecode(encodedHeader);
-  const payloadBytes = base64UrlDecode(encodedPayload);
-  const signatureBytes = base64UrlDecode(encodedSignature);
-  if (!headerBytes || !payloadBytes || !signatureBytes) return null;
-
-  let header: { alg?: string; typ?: string };
   let payload: Partial<JwtPayload>;
   try {
-    header = JSON.parse(textDecoder.decode(headerBytes)) as {
-      alg?: string;
-      typ?: string;
-    };
-    payload = JSON.parse(
-      textDecoder.decode(payloadBytes),
-    ) as Partial<JwtPayload>;
+    const verified = await jwtVerify<Partial<JwtPayload>>(
+      token,
+      textEncoder.encode(secret),
+      {
+        algorithms: ["HS256"],
+        typ: "JWT",
+        issuer: expectedIssuer,
+        audience: expectedAudience,
+      },
+    );
+    payload = verified.payload;
   } catch {
     return null;
   }
 
-  if (header.alg !== "HS256" || header.typ !== "JWT") return null;
-
-  const key = await importHmacKey(secret);
-  const expectedSignature = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      textEncoder.encode(`${encodedHeader}.${encodedPayload}`),
-    ),
-  );
-  if (!timingSafeEqual(expectedSignature, signatureBytes)) return null;
-
+  // jose lets a token leave out any of these, or name several audiences.
   if (
     typeof payload.iss !== "string" ||
     typeof payload.aud !== "string" ||
@@ -530,26 +500,7 @@ async function verifyJwt(
     return null;
   }
 
-  if (payload.iss !== expectedIssuer || payload.aud !== expectedAudience) {
-    return null;
-  }
-
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  if (payload.nbf > nowSeconds || payload.exp <= nowSeconds) {
-    return null;
-  }
-
   return payload as JwtPayload;
-}
-
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    textEncoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
 }
 
 function validAgentJwtSecret(value: unknown): string | null {
@@ -565,44 +516,6 @@ function validAgentJwtSecret(value: unknown): string | null {
 
 function agentAuthenticationUnavailable(): Response {
   return jsonResponse({ error: "agent authentication unavailable" }, 500);
-}
-
-function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let mismatch = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    mismatch |= a[i]! ^ b[i]!;
-  }
-  return mismatch === 0;
-}
-
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-}
-
-function base64UrlDecode(value: string): Uint8Array | null {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
-  const remainder = normalized.length % 4;
-  const padded = normalized + (remainder ? "=".repeat(4 - remainder) : "");
-
-  try {
-    const binary = atob(padded);
-    const out = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      out[i] = binary.charCodeAt(i);
-    }
-    return out;
-  } catch {
-    return null;
-  }
 }
 
 function jsonResponse(body: unknown, status = 200): Response {

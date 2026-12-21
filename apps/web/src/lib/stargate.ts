@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { SignJWT } from "jose";
 import { createAppId } from "@/lib/id";
 import type {
   ActivateTerminalTargetRequest as StargateActivateRequest,
@@ -20,16 +21,7 @@ import {
 const DEFAULT_ASSERTION_HEADER = "cf-access-jwt-assertion";
 const DEFAULT_ROUTE_TTL_SECONDS = 4 * 60 * 60;
 const DEFAULT_STARGATE_ADMIN_ORIGIN = "http://stargate.internal";
-const STARGATE_ADMIN_CREATE_TIMEOUT_MS = 30_000;
-const textEncoder = new TextEncoder();
-
-interface AssertionTokenOptions {
-  secret: string;
-  issuer: string;
-  audience: string;
-  subject: string;
-  ttlSeconds: number;
-}
+const STARGATE_ADMIN_TIMEOUT_MS = 30_000;
 
 /** The four mandatory non-empty route identity fields. */
 function routeMetadata(metadata: {
@@ -186,26 +178,9 @@ export async function issueStargateTerminalSession(
   };
   const response = await stargateAdminFetch("/v1/terminal-sessions", {
     method: "POST",
-    signal: AbortSignal.timeout(STARGATE_ADMIN_CREATE_TIMEOUT_MS),
     headers: {
       "content-type": "application/json",
-      [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]:
-        await createAssertionToken({
-          secret: requiredValue(
-            env.STARGATE_ADMIN_AUTH_SECRET,
-            "STARGATE_ADMIN_AUTH_SECRET",
-          ),
-          issuer: requiredValue(
-            env.STARGATE_ADMIN_AUTH_ISSUER,
-            "STARGATE_ADMIN_AUTH_ISSUER",
-          ),
-          audience: requiredValue(
-            env.STARGATE_ADMIN_AUTH_AUDIENCE,
-            "STARGATE_ADMIN_AUTH_AUDIENCE",
-          ),
-          subject: "intar-admin",
-          ttlSeconds: 60,
-        }),
+      ...(await adminAssertionHeaders()),
     },
     body: JSON.stringify(createBody),
   });
@@ -308,26 +283,9 @@ export async function stageStargateTerminalTarget(input: {
     `/v1/terminal-sessions/${encodeURIComponent(requiredValue(input.routeUsername, "routeUsername"))}/target`,
     {
       method: "POST",
-      signal: AbortSignal.timeout(STARGATE_ADMIN_CREATE_TIMEOUT_MS),
       headers: {
         "content-type": "application/json",
-        [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]:
-          await createAssertionToken({
-            secret: requiredValue(
-              env.STARGATE_ADMIN_AUTH_SECRET,
-              "STARGATE_ADMIN_AUTH_SECRET",
-            ),
-            issuer: requiredValue(
-              env.STARGATE_ADMIN_AUTH_ISSUER,
-              "STARGATE_ADMIN_AUTH_ISSUER",
-            ),
-            audience: requiredValue(
-              env.STARGATE_ADMIN_AUTH_AUDIENCE,
-              "STARGATE_ADMIN_AUTH_AUDIENCE",
-            ),
-            subject: "intar-admin",
-            ttlSeconds: 60,
-          }),
+        ...(await adminAssertionHeaders()),
       },
       body: JSON.stringify({
         run_id: input.runId,
@@ -381,26 +339,9 @@ export async function activateStargateTerminalTarget(input: {
     `/v1/terminal-sessions/${encodeURIComponent(requiredValue(input.routeUsername, "routeUsername"))}/activate`,
     {
       method: "POST",
-      signal: AbortSignal.timeout(STARGATE_ADMIN_CREATE_TIMEOUT_MS),
       headers: {
         "content-type": "application/json",
-        [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]:
-          await createAssertionToken({
-            secret: requiredValue(
-              env.STARGATE_ADMIN_AUTH_SECRET,
-              "STARGATE_ADMIN_AUTH_SECRET",
-            ),
-            issuer: requiredValue(
-              env.STARGATE_ADMIN_AUTH_ISSUER,
-              "STARGATE_ADMIN_AUTH_ISSUER",
-            ),
-            audience: requiredValue(
-              env.STARGATE_ADMIN_AUTH_AUDIENCE,
-              "STARGATE_ADMIN_AUTH_AUDIENCE",
-            ),
-            subject: "intar-admin",
-            ttlSeconds: 60,
-          }),
+        ...(await adminAssertionHeaders()),
       },
       body: JSON.stringify({
         run_id: input.runId,
@@ -443,25 +384,7 @@ export async function deleteStargateTerminalRoute(
       encodeURIComponent(routeGeneration),
     {
       method: "DELETE",
-      headers: {
-        [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]:
-          await createAssertionToken({
-            secret: requiredValue(
-              env.STARGATE_ADMIN_AUTH_SECRET,
-              "STARGATE_ADMIN_AUTH_SECRET",
-            ),
-            issuer: requiredValue(
-              env.STARGATE_ADMIN_AUTH_ISSUER,
-              "STARGATE_ADMIN_AUTH_ISSUER",
-            ),
-            audience: requiredValue(
-              env.STARGATE_ADMIN_AUTH_AUDIENCE,
-              "STARGATE_ADMIN_AUTH_AUDIENCE",
-            ),
-            subject: "intar-admin",
-            ttlSeconds: 60,
-          }),
-      },
+      headers: await adminAssertionHeaders(),
     },
   );
 
@@ -489,25 +412,7 @@ export async function deleteStargateRoute(
     `/v1/routes/${encodeURIComponent(trimmed)}`,
     {
       method: "DELETE",
-      headers: {
-        [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]:
-          await createAssertionToken({
-            secret: requiredValue(
-              env.STARGATE_ADMIN_AUTH_SECRET,
-              "STARGATE_ADMIN_AUTH_SECRET",
-            ),
-            issuer: requiredValue(
-              env.STARGATE_ADMIN_AUTH_ISSUER,
-              "STARGATE_ADMIN_AUTH_ISSUER",
-            ),
-            audience: requiredValue(
-              env.STARGATE_ADMIN_AUTH_AUDIENCE,
-              "STARGATE_ADMIN_AUTH_AUDIENCE",
-            ),
-            subject: "intar-admin",
-            ttlSeconds: 60,
-          }),
-      },
+      headers: await adminAssertionHeaders(),
     },
   );
 
@@ -520,25 +425,29 @@ export async function deleteStargateRoute(
 }
 
 async function adminAssertionHeaders(): Promise<Record<string, string>> {
-  return {
-    [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]:
-      await createAssertionToken({
-        secret: requiredValue(
-          env.STARGATE_ADMIN_AUTH_SECRET,
-          "STARGATE_ADMIN_AUTH_SECRET",
-        ),
-        issuer: requiredValue(
-          env.STARGATE_ADMIN_AUTH_ISSUER,
-          "STARGATE_ADMIN_AUTH_ISSUER",
-        ),
-        audience: requiredValue(
-          env.STARGATE_ADMIN_AUTH_AUDIENCE,
-          "STARGATE_ADMIN_AUTH_AUDIENCE",
-        ),
-        subject: "intar-admin",
-        ttlSeconds: 60,
-      }),
-  };
+  const secret = requiredValue(
+    env.STARGATE_ADMIN_AUTH_SECRET,
+    "STARGATE_ADMIN_AUTH_SECRET",
+  );
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const token = await new SignJWT({
+    iss: requiredValue(
+      env.STARGATE_ADMIN_AUTH_ISSUER,
+      "STARGATE_ADMIN_AUTH_ISSUER",
+    ),
+    aud: requiredValue(
+      env.STARGATE_ADMIN_AUTH_AUDIENCE,
+      "STARGATE_ADMIN_AUTH_AUDIENCE",
+    ),
+    sub: "intar-admin",
+    iat: nowSeconds,
+    nbf: nowSeconds,
+    exp: nowSeconds + 60,
+    jti: createAppId(),
+  })
+    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+    .sign(new TextEncoder().encode(secret));
+  return { [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]: token };
 }
 
 /** Streams every PTY session of the run to the share from now on. */
@@ -591,8 +500,14 @@ export function stargateRouteTtlMs(): number {
 
 async function stargateAdminFetch(
   path: string,
-  init: RequestInit,
+  options: RequestInit,
 ): Promise<Response> {
+  // Made only when needed: a pending timer keeps the calling Durable Object
+  // in memory until it fires.
+  const init = {
+    ...options,
+    signal: options.signal ?? AbortSignal.timeout(STARGATE_ADMIN_TIMEOUT_MS),
+  };
   const binding = env.STARGATE_ADMIN_SERVICE;
   if (binding) {
     return binding.fetch(new URL(path, DEFAULT_STARGATE_ADMIN_ORIGIN), init);
@@ -606,55 +521,6 @@ async function stargateAdminFetch(
   throw new Error(
     "STARGATE_ADMIN_SERVICE binding or STARGATE_ADMIN_BASE_URL is required",
   );
-}
-
-async function createAssertionToken(
-  options: AssertionTokenOptions,
-): Promise<string> {
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  const payload = {
-    iss: options.issuer,
-    aud: options.audience,
-    sub: options.subject,
-    iat: nowSeconds,
-    nbf: nowSeconds,
-    exp: nowSeconds + options.ttlSeconds,
-    jti: createAppId(),
-  };
-
-  const encodedHeader = base64UrlEncode(
-    textEncoder.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })),
-  );
-  const encodedPayload = base64UrlEncode(
-    textEncoder.encode(JSON.stringify(payload)),
-  );
-  const signingInput = `${encodedHeader}.${encodedPayload}`;
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    textEncoder.encode(options.secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    textEncoder.encode(signingInput),
-  );
-
-  return `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
-}
-
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
 }
 
 function assertionHeader(value?: string): string {
@@ -684,13 +550,7 @@ export async function stargateRelayAdminRequest(
     signal: AbortSignal.timeout(5_000),
     headers: {
       "content-type": "application/json",
-      [assertionHeader(env.STARGATE_ADMIN_AUTH_HEADER)]: await createAssertionToken({
-        secret: requiredValue(env.STARGATE_ADMIN_AUTH_SECRET, "STARGATE_ADMIN_AUTH_SECRET"),
-        issuer: requiredValue(env.STARGATE_ADMIN_AUTH_ISSUER, "STARGATE_ADMIN_AUTH_ISSUER"),
-        audience: requiredValue(env.STARGATE_ADMIN_AUTH_AUDIENCE, "STARGATE_ADMIN_AUTH_AUDIENCE"),
-        subject: "intar-admin",
-        ttlSeconds: 60,
-      }),
+      ...(await adminAssertionHeaders()),
     },
     body: JSON.stringify(body),
   });

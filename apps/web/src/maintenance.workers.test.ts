@@ -212,6 +212,26 @@ describe("control-plane maintenance fence", () => {
     });
   });
 
+  it("rejects a wrong secret of the same or another length", async () => {
+    const secret = maintenanceEnv.CONTROL_PLANE_MAINTENANCE_BYPASS_SECRET!;
+    for (const wrong of ["x", "x".repeat(secret.length), `${secret}x`]) {
+      const response = await handleMaintenanceMode(
+        new Request("https://intar.dev/api/maintenance/bypass", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://intar.dev",
+            "sec-fetch-site": "same-origin",
+          },
+          body: JSON.stringify({ secret: wrong }),
+        }),
+        maintenanceEnv,
+      );
+      expect(response?.status).toBe(403);
+      expect(response?.headers.has("set-cookie")).toBe(false);
+    }
+  });
+
   it("rejects cross-origin and non-JSON bypass submissions", async () => {
     for (const headers of [
       {

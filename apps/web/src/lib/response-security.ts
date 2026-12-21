@@ -76,9 +76,3 @@ function isProductionHttpsRequest(
     return false;
   }
 }
-
-export const responseSecurity = {
-  API_CACHE_CONTROL,
-  DEFAULT_CONTENT_SECURITY_POLICY,
-  DEFAULT_PERMISSIONS_POLICY,
-};

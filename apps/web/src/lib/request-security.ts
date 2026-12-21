@@ -419,15 +419,13 @@ export async function readBoundedBody(
   return bytes;
 }
 
-function rebuildRequestWithBody(request: Request, body: Uint8Array): Request {
+function rebuildRequestWithBody(
+  request: Request,
+  body: Uint8Array<ArrayBuffer>,
+): Request {
   const headers = new Headers(request.headers);
   headers.set("content-length", String(body.byteLength));
-  // `ReadableStream` chunks may be backed by a SharedArrayBuffer. Copy them
-  // into an ordinary ArrayBuffer so the DOM and Worker Request body types both
-  // preserve the exact bounded bytes.
-  const copiedBody = new Uint8Array(body.byteLength);
-  copiedBody.set(body);
-  return new Request(request, { headers, body: copiedBody });
+  return new Request(request, { headers, body });
 }
 
 function rebuildRequestWithoutBody(request: Request): Request {

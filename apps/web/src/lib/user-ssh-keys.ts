@@ -71,7 +71,9 @@ export async function normalizeTemporaryNativeSshPublicKey(raw: string) {
     if (parsed.keyType !== "ssh-ed25519") {
       throw new Error("unsupported temporary key type");
     }
-    validateEd25519PublicKeyPayload(parsed.payload);
+    if (!hasEd25519PublicKeyShape(parsed.keyType, parsed.payload)) {
+      throw new Error("invalid Ed25519 key payload");
+    }
     return parsed.normalized;
   } catch {
     throw appError(
@@ -105,6 +107,15 @@ export async function createUserSshKeyForUser(input: {
   }
 
   const parsedKey = await parseOpenSshPublicKey(input.publicKey);
+  // Stargate refuses a whole route if one of its keys is malformed, so a
+  // truncated key would also lock out the person's good ones.
+  if (!hasEd25519PublicKeyShape(parsedKey.keyType, parsedKey.payload)) {
+    throw appError(
+      400,
+      "user_ssh_key_invalid",
+      "public SSH key payload is incomplete or malformed",
+    );
+  }
   if (
     existingKeys.some(
       (candidate) =>
@@ -252,29 +263,31 @@ async function parseOpenSshPublicKey(raw: string): Promise<{
   };
 }
 
-function validateEd25519PublicKeyPayload(payload: Uint8Array): void {
+function hasEd25519PublicKeyShape(
+  keyType: string,
+  payload: Uint8Array,
+): boolean {
   // RFC 8709/OpenSSH encodes an Ed25519 public key as two SSH strings:
   // the key type and exactly 32 bytes of key material, with no trailing data.
-  if (payload.length < 4) {
-    throw new Error("truncated Ed25519 key payload");
-  }
+  // A security key's (sk-) adds a third, its application.
   const view = new DataView(
     payload.buffer,
     payload.byteOffset,
     payload.byteLength,
   );
-  const keyTypeLength = view.getUint32(0, false);
-  const keyLengthOffset = 4 + keyTypeLength;
-  if (keyLengthOffset + 4 > payload.length) {
-    throw new Error("truncated Ed25519 key payload");
+  const lengths: number[] = [];
+  let offset = 0;
+  while (offset < payload.length) {
+    if (offset + 4 > payload.length) return false;
+    const length = view.getUint32(offset, false);
+    lengths.push(length);
+    offset += 4 + length;
   }
-  const keyLength = view.getUint32(keyLengthOffset, false);
-  if (
-    keyLength !== 32 ||
-    keyLengthOffset + 4 + keyLength !== payload.length
-  ) {
-    throw new Error("invalid Ed25519 key payload");
-  }
+  return (
+    offset === payload.length &&
+    lengths.length === (keyType === "ssh-ed25519" ? 2 : 3) &&
+    lengths[1] === 32
+  );
 }
 
 function normalizeLabel(raw: string | null | undefined): string | null {

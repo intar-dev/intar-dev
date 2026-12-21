@@ -2,7 +2,7 @@
 
 import { env } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/d1";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { KINO_CONFIG_MEDIA_TYPE } from "@/control-plane/image-registry/push";
 import { user } from "@/db/schema";
 import { LOCAL_RUN_SILENCE_MS, endLocalRun, localHostId, reapSilentLocalRuns } from "@/lib/local-runs";
@@ -124,6 +124,26 @@ describe("local runs", () => {
     expect(await runRow(stale.runId)).toMatchObject({ state: "completed", active_key: null });
     expect(await runRow(fresh.runId)).toMatchObject({ state: "provisioning", active_key: STRANGER });
     expect(await reapSilentLocalRuns(env.DB, now)).toBe(0);
+  });
+
+  it("closes the other silent runs when one cannot be ended", async () => {
+    const broken = await begin("local-key-1", LEARNER);
+    const stale = await begin("local-key-1", STRANGER);
+    const now = Date.now();
+    for (const [index, run] of [broken, stale].entries()) {
+      await env.DB.prepare("UPDATE scenario_runs SET updated_at = ?2 WHERE run_id = ?1").bind(run.runId, index + 1).run();
+    }
+    await env.DB.prepare("CREATE TRIGGER broken_run BEFORE UPDATE ON scenario_runs WHEN old.user_id = 'learner'" +
+      " BEGIN SELECT RAISE(ABORT, 'broken run'); END").run();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await reapSilentLocalRuns(env.DB, now)).toBe(1);
+      expect(logged).toHaveBeenCalledWith(expect.stringContaining(broken.runId));
+    } finally {
+      logged.mockRestore();
+      await env.DB.prepare("DROP TRIGGER broken_run").run();
+    }
+    expect(await runRow(stale.runId)).toMatchObject({ state: "completed", active_key: null });
   });
 
   it("refuses a learner whose account is banned", async () => {

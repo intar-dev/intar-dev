@@ -2,7 +2,7 @@ import { beforeEach, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { agentHosts, hostActualState, hostResourceReservations, runtimeExecutions, runtimeVms, user } from "@/db/schema";
 import { actualVm, drizzle, env, resetHostRuntimeTestDatabase, seedHost, stateReport, type HostStateReportV3 } from "@/control-plane/host-runtime-do/test-fixtures";
-import { loadScenarioCapacity, loadScenarioCapacityPressure } from "./start";
+import { loadScenarioCapacity } from "./start";
 
 const now = 1_800_000_000_000;
 const unknownCapacity = { capacityPressure: null, resourceCapacity: null };
@@ -23,9 +23,7 @@ async function host(hostId: string, change?: (report: HostStateReportV3) => void
 }
 
 async function capacity() {
-  const result = await loadScenarioCapacity("user-1", now);
-  expect(await loadScenarioCapacityPressure("user-1", now)).toBe(result.capacityPressure);
-  return result;
+  return loadScenarioCapacity("user-1", now);
 }
 
 it("sums host amounts before calculating pressure", async () => {

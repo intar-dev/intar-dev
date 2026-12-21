@@ -21,7 +21,6 @@ import {
 import { appError } from "@/lib/app-error";
 import { isRevisionScenarioId } from "@/lib/scenario-id";
 import { platformHasRevisionImagesSql, readyPlatformImagesCtes } from "@/lib/scenario-runs/image-readiness";
-import { CUTOVER_WIPED_SQL, cutoverWipedError } from "@/lib/run-admission-gate";
 import type { ResourceCapacity } from "@/lib/resource-capacity";
 
 export type {
@@ -34,7 +33,7 @@ export const PUBLIC_COURSE_CATALOG_SCOPE = "public";
 
 // D1 allows 100 bound parameters, and a catalog can link more scenarios than
 // that, so an id list travels as one JSON array.
-const inJson = (column: SQLWrapper, ids: readonly string[]) =>
+export const inJson = (column: SQLWrapper, ids: readonly string[]) =>
   sql`${column} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`;
 
 export type CourseLectureState =
@@ -276,18 +275,17 @@ export async function completePureCourseLectureForUser(input: {
   const scopeKey = courseCatalogScopeKey(
     before.detail.course.organizationId,
   );
-  // The gate is checked inside the insert, so a completion in flight when
-  // the cutover wipe starts cannot land behind it.
-  await input.db.run(sql`INSERT INTO course_unit_completions
-      (user_id, scope_key, course_id, lecture_id, source_run_id, completed_at)
-    SELECT ${input.userId}, ${scopeKey}, ${before.detail.course.courseId},
-      ${before.detail.lecture.lectureId}, NULL, ${input.nowUnixMs}
-    WHERE NOT ${sql.raw(CUTOVER_WIPED_SQL)}
-    ON CONFLICT DO NOTHING`);
-  const gate = await input.db.get<{ wiped: number }>(
-    sql`SELECT ${sql.raw(CUTOVER_WIPED_SQL)} AS wiped`,
-  );
-  if (gate?.wiped) throw cutoverWipedError();
+  await input.db
+    .insert(courseUnitCompletions)
+    .values({
+      userId: input.userId,
+      scopeKey,
+      courseId: before.detail.course.courseId,
+      lectureId: before.detail.lecture.lectureId,
+      sourceRunId: null,
+      completedAt: input.nowUnixMs,
+    })
+    .onConflictDoNothing();
 
   const after = await loadCourseLectureDetailForUser(input);
   if (!after.ok) {
@@ -308,7 +306,14 @@ export async function resolveCourseLectureForScenario(input: {
   scenarioId: string;
   allowSequenceBypass?: boolean;
 }): Promise<ResolvedCourseLecture | null> {
-  const views = await loadCourseViews(input);
+  return findCourseLecture(await loadCourseViews(input), input);
+}
+
+/** Finds the unit in views loaded for the same organization. */
+export function findCourseLecture(
+  views: CourseView[],
+  input: { organizationId: string | null; scenarioId: string },
+): ResolvedCourseLecture | null {
   const orderedViews = input.organizationId
     ? [
         ...views.filter(
@@ -435,7 +440,7 @@ export async function recordLinkedCourseUnitCompletionForRun<
     .onConflictDoNothing();
 }
 
-async function loadCourseViews(input: {
+export async function loadCourseViews(input: {
   db: DrizzleD1Database;
   userId: string;
   organizationId: string | null;

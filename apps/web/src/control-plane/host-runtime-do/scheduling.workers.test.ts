@@ -2,8 +2,19 @@
 
 import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const buildMocks = vi.hoisted(() => ({ maintainMachineBuilds: vi.fn() }));
+
+vi.mock("@/lib/machine-builds", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/lib/machine-builds")>();
+  buildMocks.maintainMachineBuilds.mockImplementation(original.maintainMachineBuilds);
+  return { ...original, maintainMachineBuilds: buildMocks.maintainMachineBuilds };
+});
 import {
   testImageDigest,
+  desiredRunningVm,
+  hostDesiredState,
+  seedRun,
+  upsertDesiredVm,
   seedHost,
   connectHost,
   sendBridge,
@@ -77,6 +88,58 @@ describe("HostRuntimeDO desired-state re-push", () => {
     await runNextScheduledAlarm(stub);
     expect(await waitForMessageCount(messages, isLaggingVersion, 2, 2_000)).toBe(2);
     ws.close();
+  });
+});
+
+describe("HostRuntimeDO alarm failures", () => {
+  beforeEach(resetHostRuntimeTestDatabase);
+  afterEach(settleHostRuntimeSockets);
+
+  /** A disconnected host whose only VM ran past its lease, and its due alarm. */
+  async function seedOverdueHost(hostId: string) {
+    const db = drizzle(env.DB);
+    const now = Date.now();
+    await seedHost(hostId);
+    await seedRun({ db, hostId, runId: "run", runtimeVmName: "vm", now });
+    await mutateDesiredState(db, hostId, now, (draft) => {
+      upsertDesiredVm(draft, { ...desiredRunningVm("run", "vm", now), lease_expires_at_unix_ms: now - 1 });
+    });
+    const stub = env.HOST_RUNTIME.get(env.HOST_RUNTIME.idFromName(hostId));
+    const alarm = (failReconcile: boolean) => runInDurableObject(stub, async (instance, state) => {
+      const runtime = instance as unknown as {
+        alarm(): Promise<void>;
+        persistKnownHostId(hostId: string): Promise<void>;
+        computeNextAlarm(hostId: string): Promise<number | null>;
+      };
+      await runtime.persistKnownHostId(hostId);
+      await state.storage.put(RUNTIME_ALARM_KEY, Date.now() - 1);
+      if (failReconcile) vi.spyOn(runtime, "computeNextAlarm").mockRejectedValueOnce(new Error("injected D1 failure"));
+      await runtime.alarm();
+      return state.storage.getAlarm();
+    });
+    return { db, alarm };
+  }
+
+  it("keeps an alarm after a failed reconcile, so a disconnected host's leases still expire", async () => {
+    const { alarm } = await seedOverdueHost("host-reconcile-failure");
+    const before = Date.now();
+    expect(await alarm(true)).toBeGreaterThan(before);
+  });
+
+  it("drops the alarm of a deleted host", async () => {
+    const { db, alarm } = await seedOverdueHost("host-deleted");
+    await env.DB.prepare("DELETE FROM scenario_runs").run();
+    await db.delete(agentHosts).where(eq(agentHosts.id, "host-deleted"));
+    expect(await alarm(false)).toBeNull();
+  });
+
+  it("still expires leases when machine build maintenance fails", async () => {
+    const hostId = "host-build-failure";
+    const { db, alarm } = await seedOverdueHost(hostId);
+    buildMocks.maintainMachineBuilds.mockRejectedValueOnce(new Error("injected build failure"));
+    expect(await alarm(false)).not.toBeNull();
+    const [desired] = await db.select().from(hostDesiredState).where(eq(hostDesiredState.hostId, hostId));
+    expect(desired?.docJson.vms.map((vm) => vm.desired_phase)).toEqual(["absent"]);
   });
 });
 

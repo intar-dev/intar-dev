@@ -290,6 +290,32 @@ export async function hashStoredOAuthToken(value: string): Promise<string> {
   return encodeBase64Url(new Uint8Array(digest));
 }
 
+const EXPIRED_CREDENTIAL_GRACE_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Deletes sessions and OAuth tokens a week after they expired, at most
+ * `limit` of each. Better Auth only removes an expired session when its own
+ * cookie comes back. The grace keeps a revoked access token's row while an
+ * upload that started with it may still check it. Tokens go first: deleting a
+ * session or a refresh token rewrites the rows that name it.
+ */
+export async function purgeExpiredCredentials(
+  d1: D1Database,
+  now = Date.now(),
+  limit = 5_000,
+): Promise<void> {
+  await d1.batch(
+    ["oauth_access_token", "oauth_refresh_token", "session"].map((table) =>
+      d1
+        .prepare(
+          `DELETE FROM ${table} WHERE id IN (
+             SELECT id FROM ${table} WHERE expires_at < ?1 LIMIT ?2)`,
+        )
+        .bind(now - EXPIRED_CREDENTIAL_GRACE_MS, limit),
+    ),
+  );
+}
+
 async function deleteExactSession(session: Session): Promise<void> {
   await env.DB.prepare("DELETE FROM session WHERE token = ? AND user_id = ?")
     .bind(session.token, session.userId)
@@ -421,6 +447,25 @@ async function reserveFirstIdentitySpot(
     refuseAccountInsert(context, state, "signups_full", SIGNUPS_FULL_MESSAGE);
   }
   noteCallback(context, { reservedFor: userId });
+}
+
+/**
+ * The username a GitHub sign-up starts with. Better Auth refuses the whole
+ * sign-up for a login another account still holds, such as one its owner has
+ * since renamed away from, so that person starts without a username instead.
+ */
+async function githubUsernameFields(profile: unknown): Promise<{
+  username?: string;
+  displayUsername?: string;
+}> {
+  const login = githubLoginOf(profile);
+  if (!login) return {};
+  const taken = await env.DB.prepare(
+    "SELECT 1 AS taken FROM user WHERE username = ?1",
+  )
+    .bind(normalizeGithubUsername(login))
+    .first();
+  return taken ? {} : { username: login, displayUsername: login };
 }
 
 /**
@@ -989,6 +1034,11 @@ function buildAuthInstance() {
       "/delete-user/callback",
       "/update-user",
       "/unlink-account",
+      // These hand out the provider's own tokens, which would outlive an
+      // impersonation. Intar never uses them.
+      "/get-access-token",
+      "/refresh-token",
+      "/account-info",
       "/admin/create-user",
       "/admin/list-users",
       "/admin/ban-user",
@@ -1055,10 +1105,7 @@ function buildAuthInstance() {
       github: {
         clientId: authSetting("GITHUB_CLIENT_ID") ?? "",
         clientSecret: authSetting("GITHUB_CLIENT_SECRET") ?? "",
-        mapProfileToUser: (profile) => ({
-          username: profile.login,
-          displayUsername: profile.login,
-        }),
+        mapProfileToUser: githubUsernameFields,
         getAccountFields: refuseEndedGithubLink,
       },
     },

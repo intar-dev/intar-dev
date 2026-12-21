@@ -1293,7 +1293,7 @@ describe("the rate limit on a pipeline's calls", () => {
     const made = "ips_made-up";
     for (const [method, path] of [
       ["HEAD", BLOB], ["PUT", BLOB], ["PUT", `/registry/v1/manifests/sha256:${"e".repeat(64)}`],
-      ["POST", `/registry/v1/builds/${KEY_HEX}/result`],
+      ["POST", `/registry/v1/builds/${KEY_HEX}/result`], ["POST", `/registry/v1/clusters/${KEY_HEX}/result`],
     ] as const) {
       const response = await call(method, path, { bearer: made });
       expect([method, response.status, response.headers.get("retry-after")]).toEqual([method, 429, "10"]);

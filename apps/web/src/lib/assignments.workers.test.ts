@@ -2,7 +2,7 @@
 
 import { env } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/d1";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   courseCatalogs,
   member,
@@ -78,6 +78,23 @@ describe("course assignments", () => {
         }),
       }),
     ]);
+
+    // More assignments of one organization read its courses no more often.
+    const statements = async () => {
+      const prepare = vi.spyOn(env.DB, "prepare");
+      try {
+        const assignments = await listMyAssignments({ userId: "learner" });
+        return { assignments: assignments.length, statements: prepare.mock.calls.length };
+      } finally {
+        prepare.mockRestore();
+      }
+    };
+    const one = await statements();
+    expect(one.assignments).toBe(1);
+    await db.insert(scenarioAssignments).values({
+      id: "unlinked", organizationId: "org", scenarioId: "unlinked", assignedBy: "learner", createdAt: 0,
+    });
+    expect(await statements()).toEqual({ assignments: 2, statements: one.statements });
   });
 });
 

@@ -2,8 +2,7 @@ import { revokeStargateHostRelay } from "@/lib/stargate-relay";
 import { DurableObject } from "cloudflare:workers";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
-import { agentHosts, hostActualState, scenarioRuns, runtimeExecutions } from "@/db/schema";
-import { nextPendingHostCpuReservationExpiry } from "@/control-plane/host-cpu-reservations";
+import { agentHosts, scenarioRuns, runtimeExecutions } from "@/db/schema";
 import {
   buildInitialRunState,
   recomputeRunState,
@@ -129,7 +128,7 @@ export class HostRuntimeBase extends DurableObject<Cloudflare.Env> {
     return deadline === undefined || (deadline !== null && deadline <= Date.now());
   }
 
-  private async armNextAlarm(runtimeDeadline?: number | null): Promise<void> {
+  protected async armNextAlarm(runtimeDeadline?: number | null): Promise<void> {
     await this.ctx.storage.transaction(async (storage) => {
       const currentAlarm = await storage.getAlarm();
       const stored = await storage.get<number | null>(RUNTIME_ALARM_KEY);
@@ -191,7 +190,7 @@ export class HostRuntimeBase extends DurableObject<Cloudflare.Env> {
       hostId,
       now,
     );
-    const lag = await this.loadDesiredVersionLag(hostId, now, desiredState);
+    const lagging = await this.isDesiredVersionLagging(hostId);
     const undeliveredDesired = activeSocket
       ? activeSocket.attachment.lastDesiredVersionSent !== desiredState.version
       : false;
@@ -216,16 +215,11 @@ export class HostRuntimeBase extends DurableObject<Cloudflare.Env> {
       .bind(hostId)
       .first<{ expires_at: number | null }>();
     const nextRuntimeLeaseExpiry = runtimeLease?.expires_at ?? undefined;
-    const nextReservationExpiry = await nextPendingHostCpuReservationExpiry(
-      drizzle(this.env.DB),
-      hostId,
-    );
     if (
       !activeSocket &&
       !undeliveredDesired &&
       typeof nextLeaseExpiry !== "number" &&
       typeof nextRuntimeLeaseExpiry !== "number" &&
-      typeof nextReservationExpiry !== "number" &&
       desiredState.builds.length === 0
     ) {
       // A lagging applied version alone does not keep the alarm armed:
@@ -247,10 +241,7 @@ export class HostRuntimeBase extends DurableObject<Cloudflare.Env> {
           : nextRuntimeLeaseExpiry + 1,
       );
     }
-    if (typeof nextReservationExpiry === "number") {
-      candidates.push(Math.max(now + 1, nextReservationExpiry + 1));
-    }
-    if (lag.lagging && activeSocket) {
+    if (lagging && activeSocket) {
       // The re-push waits for the threshold after the last dispatch, so aim one
       // tick past it. A fallback alarm armed from a reading taken before that
       // dispatch fires just short of it, and timing from that alarm's own clock
@@ -444,32 +435,17 @@ export class HostRuntimeBase extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  protected async loadDesiredVersionLag(
-    hostId: string,
-    nowUnixMs: number,
-    desiredState?: HostDesiredStateV3,
-  ): Promise<{
-    lagging: boolean;
-    desiredVersion: number;
-    appliedVersion: number | null;
-  }> {
-    const db = drizzle(this.env.DB);
-    const desired =
-      desiredState ??
-      (await loadStoredHostDesiredState(db, hostId, nowUnixMs));
-    const rows = await db
-      .select({
-        appliedDesiredVersion: hostActualState.appliedDesiredVersion,
-      })
-      .from(hostActualState)
-      .where(eq(hostActualState.hostId, hostId))
-      .limit(1);
-    const appliedVersion = rows[0]?.appliedDesiredVersion ?? null;
-    return {
-      lagging: appliedVersion !== null && appliedVersion < desired.version,
-      desiredVersion: desired.version,
-      appliedVersion,
-    };
+  protected async isDesiredVersionLagging(hostId: string): Promise<boolean> {
+    const lagging = await this.env.DB.prepare(
+      `SELECT 1
+       FROM host_desired_state desired
+       INNER JOIN host_actual_state actual ON actual.host_id = desired.host_id
+       WHERE desired.host_id = ?
+         AND actual.applied_desired_version < desired.version`,
+    )
+      .bind(hostId)
+      .first();
+    return lagging !== null;
   }
 
   protected async loadKnownHostId(): Promise<string | null> {

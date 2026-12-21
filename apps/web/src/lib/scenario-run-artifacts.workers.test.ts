@@ -3,7 +3,7 @@
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agentHosts,
   scenarioRunArtifacts,
@@ -89,6 +89,21 @@ describe("scenario run artifact ledger", () => {
       replayState: "ready",
       hasReplay: true,
     });
+  });
+
+  it("lists a run with its recorded course without reading any catalog", async () => {
+    await seedCompletedRun();
+    await drizzle(env.DB).update(scenarioRuns).set({
+      courseScopeKey: "public", courseId: "course", courseTitle: "Course", lectureId: "lecture", lectureOrdinal: 2, lectureCount: 3,
+    });
+    const prepare = vi.spyOn(env.DB, "prepare");
+    try {
+      const runs = await listScenarioRunsForUser({ userId: "user-1" });
+      expect(runs[0]?.courseLocation).toMatchObject({ courseId: "course", lectureId: "lecture", step: 2, steps: 3 });
+      expect(prepare).toHaveBeenCalledTimes(1);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it("does not advertise console-only archives as replays", async () => {

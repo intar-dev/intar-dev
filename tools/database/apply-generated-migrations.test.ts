@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { REMOVAL_MIGRATION_IDX } from "./apply-removal-migration";
 import {
   applyGeneratedMigrations,
   generatedMigrationBatch,
@@ -17,6 +16,8 @@ import {
 
 /** Every committed generated migration, in journal order. */
 const COMMITTED_COUNT = expectedGeneratedD1Schema().committedMigrationCount;
+/** The schema before 0013_amused_kinsey_walden. */
+const REMOVAL_MIGRATION_IDX = 13;
 /** The schema before personal-metal fields and credential generations. */
 const APPENDED_IDX = 19;
 

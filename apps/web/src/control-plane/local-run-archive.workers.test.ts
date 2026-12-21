@@ -14,6 +14,7 @@ import { user } from "@/db/schema";
 import { hashStoredOAuthToken } from "@/lib/auth";
 import { DESKTOP_OAUTH_CLIENT_ID, localRunRequest, startLocalRunRequest, type LocalRunView } from "@/lib/desktop-channel";
 import { endLocalRun } from "@/lib/local-runs";
+import { deleteFinishedScenarioRunForUser } from "@/lib/scenario-runs/lifecycle";
 import { ensureFixtureMember } from "@/test/account-fixtures";
 import { resetD1Database } from "@/test/d1-migrations";
 import desktopClientSeed from "../../seeds/desktop-oauth-client.sql?raw";
@@ -192,6 +193,54 @@ describe("the desktop app's archive routes", () => {
     // An agent's progress route and anything unknown do not exist for the app.
     expect((await archive(secret, vmPath(run, vm, "archive-stage"), json({ stage: "raw_files_saved" }))).status).toBe(404);
     expect((await archive(secret, "/anything-else")).status).toBe(404);
+  });
+
+  it("drops what was not stored when the run ends, and keeps what was", async () => {
+    const secret = await token("good", LEARNER);
+    const run = await startRun(secret);
+    const vm = run.machines[0]!.runtimeName;
+    expect((await begin(secret, run, vm, [await cast(1), await cast(2), await cast(3)])).status).toBe(200);
+    for (const ordinal of [1, 2]) {
+      expect((await archive(secret, vmPath(run, vm, `artifacts/${ordinal}/multipart-begin`))).status).toBe(200);
+      expect((await archive(secret, vmPath(run, vm, `artifacts/${ordinal}/parts/1`), put(CAST))).status).toBe(200);
+    }
+    expect((await archive(secret, vmPath(run, vm, "artifacts/1/complete"))).status).toBe(200);
+    const open = await env.DB.prepare("SELECT r2_key, r2_upload_id, uploaded_parts_json FROM runtime_artifact_uploads" +
+      " JOIN runtime_artifacts ON id = artifact_id").first<{ r2_key: string; r2_upload_id: string; uploaded_parts_json: string }>();
+    // As a run that settled before its end was called: only its artifacts are left to drop.
+    const settle = async () => {
+      const row = await env.DB.prepare("SELECT state_json FROM scenario_runs WHERE run_id = ?1").bind(run.runId).first<{ state_json: string }>();
+      const state = JSON.parse(row!.state_json) as { vms: Array<{ phase: string }> };
+      state.vms.forEach((machine) => { machine.phase = "completed"; });
+      await env.DB.prepare("UPDATE scenario_runs SET active_key = NULL, state = 'completed', state_json = ?2 WHERE run_id = ?1")
+        .bind(run.runId, JSON.stringify(state)).run();
+    };
+    await settle();
+    expect(await endLocalRun({ d1: env.DB, runId: run.runId, userId: LEARNER })).toBe(true);
+
+    for (const table of ["runtime_artifacts", "scenario_run_artifacts"]) {
+      const { results } = await env.DB.prepare(`SELECT ordinal, upload_status, r2_key FROM ${table}`).all<{ r2_key: string }>();
+      expect(results).toEqual([expect.objectContaining({ ordinal: 1, upload_status: "uploaded" })]);
+      expect(await env.VM_RUN_ARTIFACTS_BUCKET.head(results[0]!.r2_key)).not.toBeNull();
+    }
+    await expect(env.VM_RUN_ARTIFACTS_BUCKET.resumeMultipartUpload(open!.r2_key, open!.r2_upload_id)
+      .complete(JSON.parse(open!.uploaded_parts_json) as R2UploadedPart[])).rejects.toThrow();
+    await deleteFinishedScenarioRunForUser({ runId: run.runId, userId: LEARNER });
+    expect(await stored()).toBe(0);
+  });
+
+  it("drops an upload the run ended in the middle of", async () => {
+    const secret = await token("good", LEARNER);
+    const run = await startRun(secret);
+    const vm = run.machines[0]!.runtimeName;
+    expect((await begin(secret, run, vm, [await cast(1)])).status).toBe(200);
+    expect((await archive(secret, vmPath(run, vm, "artifacts/1/multipart-begin"))).status).toBe(200);
+    expect(await endLocalRun({ d1: env.DB, runId: run.runId, userId: LEARNER })).toBe(true);
+    expect(await stored()).toBe(0);
+    // The app's late steps are refused and bring nothing back.
+    expect((await archive(secret, vmPath(run, vm, "artifacts/1/parts/1"), put(CAST))).status).toBe(409);
+    expect((await begin(secret, run, vm, [await cast(1)])).status).toBeGreaterThanOrEqual(400);
+    expect(await stored()).toBe(0);
   });
 
   it("refuses a run that was ended first", async () => {

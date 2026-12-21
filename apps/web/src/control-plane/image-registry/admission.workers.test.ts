@@ -1,11 +1,12 @@
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resetD1Database } from "@/test/d1-migrations";
 import {
   REGISTRY_ADMISSION_KEY,
   REGISTRY_CLOSED_SESSION_RETAIN_MS,
   REGISTRY_SESSION_HEADER,
   acquireRegistrySweep,
+  admitInternalRegistryOperation,
   admitRegistryOperation,
   assertRegistrySweepDeletable,
   compactRegistryAdmissionHistory,
@@ -385,6 +386,47 @@ describe("image registry admission", () => {
     expect(reaped.reapedWriters).toEqual([admitted.lease.operationId]);
     expect(await writerRowIds()).toEqual([]);
     expect((await readRegistryIdleState(env)).idle).toBe(true);
+  });
+
+  it("tries a failed release again, and logs one it has to give up on", async () => {
+    const admit = async (failures: number) => {
+      const database = new Proxy(env.DB, {
+        get(target, key) {
+          if (key !== "prepare") return Reflect.get(target, key).bind(target);
+          return (query: string) => {
+            const statement = target.prepare(query);
+            if (!query.startsWith("DELETE FROM image_registry_operation_writers")) return statement;
+            return {
+              bind: (...values: unknown[]) => ({
+                run: async () => {
+                  if (failures-- > 0) throw new Error("D1 is unavailable");
+                  return statement.bind(...values).run();
+                },
+              }),
+            };
+          };
+        },
+      });
+      const admitted = await admitInternalRegistryOperation(
+        { DB: database },
+        { operation: "run_start", owner: { kind: "system", id: "user" } },
+      );
+      if (!admitted.ok) throw new Error("the gate is open");
+      return admitted.lease;
+    };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await (await admit(1)).complete("ok");
+      expect(await writerRowIds()).toEqual([]);
+      expect(errors).not.toHaveBeenCalled();
+
+      const lost = await admit(Infinity);
+      await expect(lost.complete("ok")).resolves.toBeUndefined();
+      expect(await writerRowIds()).toEqual([lost.operationId]);
+      expect(errors.mock.calls.flat().join()).toContain(lost.operationId);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it("keeps a publish write protected while its own session closes", async () => {

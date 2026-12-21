@@ -32,9 +32,9 @@ export const POST: APIRoute = async ({ request }) => {
   const authz = await requireUserContext(request);
   if (!authz.ok) return authz.response;
 
-  let body: CreateUserSshKeyBody;
+  let body: CreateUserSshKeyBody | null;
   try {
-    body = (await request.json()) as CreateUserSshKeyBody;
+    body = (await request.json()) as CreateUserSshKeyBody | null;
   } catch {
     return jsonResponse({ error: "invalid json body" }, { status: 400 });
   }
@@ -42,8 +42,8 @@ export const POST: APIRoute = async ({ request }) => {
   try {
     const key = await createUserSshKeyForUser({
       userId: authz.context.userId,
-      label: typeof body.label === "string" ? body.label : null,
-      publicKey: typeof body.publicKey === "string" ? body.publicKey : "",
+      label: typeof body?.label === "string" ? body.label : null,
+      publicKey: typeof body?.publicKey === "string" ? body.publicKey : "",
     });
     try {
       await revokeScenarioNativeProfileRoutesForUser(authz.context.userId);

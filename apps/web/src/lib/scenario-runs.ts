@@ -21,7 +21,6 @@ export {
   deleteFinishedScenarioRunForUser,
   expireOverdueRunLeases,
   createScenarioSshSessionForUser,
-  listHostRunsForUser,
 } from "./scenario-runs/lifecycle";
 export {
   revokeScenarioNativeProfileRoutesForUser,

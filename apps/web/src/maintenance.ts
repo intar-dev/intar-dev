@@ -1,3 +1,5 @@
+import { timingSafeEqual } from "node:crypto";
+import { encodeBase64Url } from "@/lib/base64url";
 import type {
   CleanupPauseResult,
   CleanupRunRequest,
@@ -405,9 +407,10 @@ async function signExpiry(expiresAt: number, secret: string): Promise<string> {
     key,
     encoder.encode(`intar-maintenance-v1.${expiresAt}`),
   );
-  return base64Url(new Uint8Array(signature));
+  return encodeBase64Url(new Uint8Array(signature));
 }
 
+// The digests have equal length, which timingSafeEqual requires.
 async function equalSecrets(left: string, right: string): Promise<boolean> {
   const leftDigest = await crypto.subtle.digest(
     "SHA-256",
@@ -417,13 +420,10 @@ async function equalSecrets(left: string, right: string): Promise<boolean> {
     "SHA-256",
     encoder.encode(right),
   );
-  const leftBytes = new Uint8Array(leftDigest);
-  const rightBytes = new Uint8Array(rightDigest);
-  let mismatch = leftBytes.length ^ rightBytes.length;
-  for (let index = 0; index < leftBytes.length; index += 1) {
-    mismatch |= leftBytes[index]! ^ rightBytes[index]!;
-  }
-  return mismatch === 0;
+  return timingSafeEqual(
+    new Uint8Array(leftDigest),
+    new Uint8Array(rightDigest),
+  );
 }
 
 export function controlPlaneMaintenanceEnabled(
@@ -622,7 +622,7 @@ function maintenancePage(): Response {
 }
 
 function maintenanceNonce(): string {
-  return base64Url(crypto.getRandomValues(new Uint8Array(18)));
+  return encodeBase64Url(crypto.getRandomValues(new Uint8Array(18)));
 }
 
 function maintenanceHeaders(contentType: string): Headers {
@@ -652,13 +652,4 @@ function cookieValue(header: string | null, name: string): string | null {
     }
   }
   return null;
-}
-
-function base64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary)
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replace(/=+$/u, "");
 }

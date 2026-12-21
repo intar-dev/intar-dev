@@ -265,6 +265,27 @@ describe("RunShareDO", () => {
     expect((await env.SHARE_LIVE_BUCKET.list({ prefix: `${shareId}/` })).objects).toEqual([]);
   });
 
+  it("does not wait for ever on the cache purge", async () => {
+    const { stub } = await initShare();
+    const purge = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null));
+    try {
+      await runInDurableObject(stub, async (instance) => {
+        const share = instance as unknown as { env: object; fetch(request: Request): Promise<Response> };
+        share.env = Object.assign(Object.create(share.env), {
+          SHARE_LIVE_PURGE_TOKEN: "token", SHARE_LIVE_ZONE_ID: "zone", SHARE_LIVE_ORIGIN: "https://live.example.test",
+        });
+        const response = await share.fetch(new Request("https://run-share.internal/wipe", { method: "POST" }));
+        expect(response.status).toBe(204);
+      });
+      expect(purge).toHaveBeenCalledWith(
+        "https://api.cloudflare.com/client/v4/zones/zone/purge_cache",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+    } finally {
+      purge.mockRestore();
+    }
+  });
+
   it("turns a recording into output that keeps the learner's pace", () => {
     const cast = [
       JSON.stringify({ version: 3, term: { cols: 100, rows: 28 }, timestamp: 1 }),

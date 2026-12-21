@@ -225,8 +225,8 @@ export const scenarioRevisions = sqliteTable(
     // sha256 of the canonical `doc_json`, set when the revision is ready.
     contentDigest: text("content_digest"),
     // How the revision behaves, without what only people read (#454): set
-    // with `content_digest`. Null on a row from before, until the source's
-    // pass fills it in.
+    // with `content_digest`. Null on a row from before, until a newer revision
+    // of its scenario is compared with it.
     behaviourDigest: text("behaviour_digest"),
     // Each machine's spec without its tasks, taken at ingest; and, once the
     // revision is ready, that with each machine's image and shape: what a

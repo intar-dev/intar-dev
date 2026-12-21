@@ -2,8 +2,9 @@ import { and, eq, exists, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import {
   agentBootstrapTokens, agentHosts,
-  runtimeExecutions, user,
+  runtimeExecutions,
 } from "@/db/schema";
+import { activeAdministrator } from "@/lib/platform-admin-authority";
 
 /** Invalidate a platform host even if its creator or control socket is gone. */
 export async function revokePlatformHost(input: {
@@ -13,13 +14,7 @@ export async function revokePlatformHost(input: {
 }): Promise<boolean> {
   const db = drizzle(input.d1);
   const now = Date.now();
-  const currentAdmin = exists(db.select({ id: user.id }).from(user)
-    .where(and(
-      eq(user.id, input.actorUserId),
-      isNull(user.deletedAt),
-      sql`coalesce(${user.banned}, 0) = 0`,
-      sql`instr(',' || replace(lower(coalesce(${user.role}, '')), ' ', '') || ',', ',admin,') > 0`,
-    )));
+  const currentAdmin = activeAdministrator(input.actorUserId);
   const revokedHost = exists(db.select({ id: agentHosts.id }).from(agentHosts)
     .where(and(
       eq(agentHosts.id, input.hostId),

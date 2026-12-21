@@ -2,7 +2,7 @@
 
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { hostCpuReservations, runtimeExecutions, session } from "@/db/schema";
+import { runtimeExecutions, session } from "@/db/schema";
 import { RUN_STATUS_PING, RUN_STATUS_PONG } from "@/lib/run-status-heartbeat";
 import { ensureFixtureMember, revokeFixtureAccount } from "@/test/account-fixtures";
 import {
@@ -319,46 +319,6 @@ describe("HostRuntimeDO run status stream", () => {
     expect(wake.status).toBe(202);
     await runNextScheduledAlarm(listener.stub);
 
-    const invalidation = await waitForStatusMessage(listener.messages, isInvalidate);
-    const row = await env.DB.prepare(
-      "SELECT state, updated_at FROM scenario_runs WHERE run_id = ?1",
-    )
-      .bind(runId)
-      .first<{ state: string; updated_at: number }>();
-    expect(row?.state).toBe("failed");
-    expect(invalidation.revision).toBe(row?.updated_at);
-
-    listener.ws.close();
-  });
-
-  it("notifies with the committed revision when an undispatched reservation expires", async () => {
-    const hostId = "host-status-reservation-expiry";
-    const runId = "run-status-reservation-expiry";
-    const now = Date.now();
-    await seedHost(hostId);
-    const db = drizzle(env.DB);
-    await seedRun({ db, hostId, runId, now });
-    const listener = await openStatusStream({ hostId, runId, now });
-    await waitForStatusMessage(listener.messages, isSubscribed);
-    // A start that never reached the host: its reservation outlived its TTL.
-    await db.insert(hostCpuReservations).values({
-      runId,
-      hostId,
-      cpuMillis: 500,
-      state: "pending",
-      expiresAt: now - 1,
-      createdAt: now - 61_000,
-      updatedAt: now - 61_000,
-    });
-
-    const wake = await listener.stub.fetch(
-      "http://host-runtime/_internal/wake",
-      { method: "POST" },
-    );
-    expect(wake.status).toBe(202);
-    await runNextScheduledAlarm(listener.stub);
-
-    // The caller cannot know the revision, so the fanout reads it.
     const invalidation = await waitForStatusMessage(listener.messages, isInvalidate);
     const row = await env.DB.prepare(
       "SELECT state, updated_at FROM scenario_runs WHERE run_id = ?1",

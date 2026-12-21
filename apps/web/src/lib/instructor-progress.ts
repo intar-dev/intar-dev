@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { member, scenarioAssignments, scenarioRuns, user } from "@/db/schema";
 import {
@@ -8,6 +8,7 @@ import {
   type ProgressStatus,
   type RunFacts,
 } from "@/lib/progress-status";
+import { inJson } from "@/lib/course-catalogs";
 import { listEnabledScenarioTitles } from "@/lib/scenario-runs";
 import { requireOrganizationRole } from "@/lib/organizations";
 
@@ -92,11 +93,11 @@ export async function getOrganizationProgress(params: {
     .from(scenarioRuns)
     .where(
       and(
-        inArray(
+        inJson(
           scenarioRuns.userId,
           roster.map((row) => row.userId),
         ),
-        inArray(
+        inJson(
           scenarioRuns.scenarioId,
           scenarios.map((row) => row.scenarioId),
         ),

@@ -32,32 +32,21 @@ describe("agent-KVM run admission gate", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("lets a drain end the wipe hold, so an admin proof can run before learners", async () => {
-    await drizzle(env.DB).insert(runtimeOperationGates).values({
-      key: IMAGE_CUTOVER_GATE,
-      state: "wiped",
-      updatedAt: Date.now(),
-    });
-    await expect(
-      assertAgentKvmRunsOpen(env.DB, { allowDrainedAdminProof: true }),
-    ).rejects.toMatchObject({ code: "runtime_cutover_drained" });
-
-    const response = await handleImageCutoverGate(
+  it("drains and reopens through the operators' route", async () => {
+    const post = async (state: string) => (await handleImageCutoverGate(
       new Request("https://intar.test/gate", {
         method: "POST",
         headers: { authorization: "Bearer test-publish-token" },
-        body: JSON.stringify({ state: "drained" }),
+        body: JSON.stringify({ state }),
       }),
       env,
-    );
-    expect(await response.json()).toMatchObject({ state: "drained", wiped: false });
-
-    await expect(
-      assertAgentKvmRunsOpen(env.DB, { allowDrainedAdminProof: true }),
-    ).resolves.toBeUndefined();
+    )).json();
+    expect(await post("drained")).toMatchObject({ state: "drained", wiped: false });
     await expect(assertAgentKvmRunsOpen(env.DB)).rejects.toMatchObject({
       code: "runtime_cutover_drained",
     });
+    expect(await post("open")).toMatchObject({ state: "open", wiped: false });
+    await expect(assertAgentKvmRunsOpen(env.DB)).resolves.toBeUndefined();
   });
 
   it("keeps normal and admin proof runs open when the gate is open", async () => {
