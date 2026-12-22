@@ -37,6 +37,7 @@ export {
   runtimeVms,
 } from "./schema/runtime";
 export {
+  courseBadges,
   courseUnitCompletions,
   scenarioRunArtifacts,
   scenarioRunArtifactUploads,

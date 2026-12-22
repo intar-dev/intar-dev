@@ -75,6 +75,7 @@ describe("generated migration apply", () => {
         "0056_fuzzy_black_tarantula",
         "0057_supreme_madame_masque",
         "0058_massive_excalibur",
+        "0059_blushing_joseph",
       ]);
     } finally {
       fixture.database.close(false);
@@ -154,6 +155,7 @@ describe("generated migration apply", () => {
         "0056_fuzzy_black_tarantula",
         "0057_supreme_madame_masque",
         "0058_massive_excalibur",
+        "0059_blushing_joseph",
       ]);
 
       const evidence = await applyGeneratedMigrations(client);

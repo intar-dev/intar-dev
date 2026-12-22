@@ -60,9 +60,9 @@ describe("rehearsal entrypoint", () => {
         preservedRows: number;
       };
       expect(evidence.baselineTags).toHaveLength(58);
-      expect(evidence.appliedTags).toEqual(["0058_massive_excalibur"]);
-      expect(evidence.appliedMigrationCount).toBe(59);
-      expect(evidence.committedMigrationCount).toBe(59);
+      expect(evidence.appliedTags).toEqual(["0058_massive_excalibur", "0059_blushing_joseph"]);
+      expect(evidence.appliedMigrationCount).toBe(60);
+      expect(evidence.committedMigrationCount).toBe(60);
       expect(evidence.foreignKeyViolations).toBe(0);
       expect(evidence.droppedTables).toEqual([]);
       expect(evidence.preservedRows).toBeGreaterThan(0);
@@ -76,7 +76,7 @@ describe("rehearsal entrypoint", () => {
       // The disposable database is deleted in the entrypoint's finally block,
       // so the run leaves nothing behind.
       expect(log.requests.some((entry) => entry.startsWith("DELETE"))).toBe(true);
-      expect(log.ledgerRows).toBe(59);
+      expect(log.ledgerRows).toBe(60);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

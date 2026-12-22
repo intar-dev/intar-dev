@@ -60,7 +60,7 @@ describe("pending migration D1 rehearsal", () => {
         appliedCount: BASELINE,
       });
       expect(evidence.baselineTags).toHaveLength(BASELINE);
-      expect(evidence.appliedTags).toEqual(["0058_massive_excalibur"]);
+      expect(evidence.appliedTags).toEqual(["0058_massive_excalibur", "0059_blushing_joseph"]);
       expect(evidence.appliedMigrationCount).toBe(evidence.committedMigrationCount);
       expect(evidence.foreignKeyViolations).toBe(0);
       expect(evidence.droppedTables).toEqual([]);
