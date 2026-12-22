@@ -146,6 +146,32 @@ describe("local runs", () => {
     expect(await runRow(stale.runId)).toMatchObject({ state: "completed", active_key: null });
   });
 
+  it("drops an ended run's pending recording later when storage failed at the end", async () => {
+    const { runId } = await begin();
+    await env.DB.prepare(
+      "INSERT INTO scenario_run_artifacts (id, run_id, vm_id, ordinal, kind, filename, content_type, size_bytes, sha256, r2_key, upload_status)" +
+        " VALUES ('pending-1', ?1, 'web', 0, 'ssh_recording_raw', 'a.cast', 'text/plain', 1, 'sha', 'runs/pending-1', 'pending')",
+    ).bind(runId).run();
+    const pending = () => count("SELECT count(*) AS n FROM scenario_run_artifacts WHERE run_id = ?1", runId);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const storage = vi.spyOn(env.VM_RUN_ARTIFACTS_BUCKET, "delete").mockRejectedValue(new Error("R2 is down"));
+    try {
+      expect(await endLocalRun({ d1: env.DB, runId, userId: LEARNER })).toBe(true);
+      expect(logged).toHaveBeenCalledWith(expect.stringContaining("R2 is down"));
+    } finally {
+      storage.mockRestore();
+      logged.mockRestore();
+    }
+    expect(await runRow(runId)).toMatchObject({ state: "completed", active_key: null });
+    expect(await pending()).toBe(1);
+
+    // Not before the silence window: a failed run may still be uploading.
+    expect(await reapSilentLocalRuns(env.DB)).toBe(0);
+    expect(await reapSilentLocalRuns(env.DB, Date.now() + LOCAL_RUN_SILENCE_MS + 1_000)).toBe(1);
+    expect(await pending()).toBe(0);
+    expect(await reapSilentLocalRuns(env.DB, Date.now() + LOCAL_RUN_SILENCE_MS + 1_000)).toBe(0);
+  });
+
   it("refuses a learner whose account is banned", async () => {
     await env.DB.prepare("UPDATE user SET banned = 1 WHERE id = ?1").bind(LEARNER).run();
     await expect(begin()).rejects.toMatchObject({ code: "access_revoked" });

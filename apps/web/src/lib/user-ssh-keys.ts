@@ -58,7 +58,15 @@ export async function listUserAuthorizedSshKeysForNativeRoutes(
 ): Promise<AuthorizedLaunchSshKey[]> {
   const keys = await listUserSshKeysForUser(userId);
   return keys
-    .filter((key) => ALLOWED_SSH_KEY_TYPES.has(key.keyType))
+    .filter(
+      (key) =>
+        ALLOWED_SSH_KEY_TYPES.has(key.keyType) &&
+        // Keys stored before the check on adding one may be truncated.
+        hasEd25519PublicKeyShape(
+          key.keyType,
+          decodeBase64(key.publicKeyOpenssh.split(" ")[1] ?? ""),
+        ),
+    )
     .map((key) => ({
       publicKeyOpenssh: key.publicKeyOpenssh,
       fingerprintSha256: key.fingerprintSha256,

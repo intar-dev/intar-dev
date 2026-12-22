@@ -8,7 +8,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { cleanupWorker } from "./workers/image-registry-cleanup/worker.config";
 
 // `astro dev`, and `astro build --mode development` for a local preview.
-const isLocalDevelopment = process.argv.includes("dev") || process.argv.includes("development");
+const isLocalDevelopment = process.argv.some((arg) => /^(dev|(--mode=)?development)$/.test(arg));
 
 // https://astro.build/config
 export default defineConfig({
@@ -66,7 +66,6 @@ export default defineConfig({
         // on that request re-optimizes the bundle and reloads every open page,
         // which fails the first UI test of each worker.
         include: [
-          "picomatch",
           "@better-auth/core/context",
           "@better-auth/oauth-provider",
           "@better-auth/sso",

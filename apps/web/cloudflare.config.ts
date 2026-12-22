@@ -142,6 +142,9 @@ export default defineConfig(({ mode }) => {
         REGISTRY_PIPELINE_RATE_LIMITER: bindings.rateLimit({ namespace: "88427093", simple: { limit: 2000, period: 10 } }),
         ASSETS: bindings.assets(),
       },
+      // A change that drops one of these classes must keep its name here as
+      // `exports.durableObject({ state: "deleted" })` in the same deploy. That
+      // deletes the class's stored objects for good.
       exports: {
         HostRuntimeDO: exports.durableObject({ storage: "sqlite" }),
         ScenarioSourceDO: exports.durableObject({ storage: "sqlite" }),

@@ -45,7 +45,8 @@ export function ensureLocalHostStatement(
  * stays failed), the learner's active slot is freed whether or not a shutdown
  * was requested first, and a solved run counts for its course. The state of a
  * run that has fully ended is left untouched. Recordings that were not stored
- * by then are dropped.
+ * by then are dropped; if that fails, the run has still ended and the reaper
+ * tries again.
  */
 export async function endLocalRun(input: {
   d1: D1Database;
@@ -71,7 +72,17 @@ export async function endLocalRun(input: {
       releaseActiveSlot: true,
     });
   }
-  await dropPendingArtifacts(input.d1, input.runId);
+  try {
+    await dropPendingArtifacts(input.d1, input.runId);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "local_run_artifact_drop_failed",
+        runId: input.runId,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
   return true;
 }
 
@@ -97,15 +108,27 @@ async function dropPendingArtifacts(d1: D1Database, runId: string): Promise<void
   ]);
 }
 
-/** Closes local runs that have been silent for too long. Bounded per call. */
+/**
+ * Closes local runs that have been silent for too long, and drops what an
+ * ended one still has pending. Bounded per call.
+ */
 export async function reapSilentLocalRuns(
   d1: D1Database,
   now = Date.now(),
 ): Promise<number> {
   const { results } = await d1.prepare(
-    "SELECT run_id FROM scenario_runs WHERE runtime = 'local'" +
+    "SELECT run_id, updated_at FROM scenario_runs WHERE runtime = 'local'" +
       // Not IS NOT NULL: only a range uses the unique index on active_key.
       " AND active_key > '' AND updated_at < ?1" +
+      // ponytail: reads every local run (by the host index); index the pending
+      // artifacts if there are ever too many.
+      " UNION ALL SELECT run_id, updated_at FROM scenario_runs" +
+      " WHERE host_id >= 'local:' AND host_id < 'local;' AND runtime = 'local'" +
+      " AND active_key IS NULL AND updated_at < ?1" +
+      " AND (EXISTS (SELECT 1 FROM scenario_run_artifacts artifact" +
+      " WHERE artifact.run_id = scenario_runs.run_id AND artifact.upload_status <> 'uploaded')" +
+      " OR EXISTS (SELECT 1 FROM runtime_artifacts artifact" +
+      " WHERE artifact.execution_id = scenario_runs.runtime_execution_id AND artifact.upload_status <> 'uploaded'))" +
       " ORDER BY updated_at LIMIT 50",
   ).bind(now - LOCAL_RUN_SILENCE_MS).all<{ run_id: string }>();
   let closed = 0;

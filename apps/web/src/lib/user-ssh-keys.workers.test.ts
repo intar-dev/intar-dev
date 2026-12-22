@@ -7,6 +7,7 @@ import { resetD1Database } from "@/test/d1-migrations";
 import { generateSshEd25519KeyPair } from "./ssh-ed25519";
 import {
   createUserSshKeyForUser,
+  listUserAuthorizedSshKeysForNativeRoutes,
   normalizeTemporaryNativeSshPublicKey,
 } from "./user-ssh-keys";
 
@@ -43,6 +44,17 @@ describe("profile SSH public keys", () => {
     await expect(
       createUserSshKeyForUser({ userId: "key-owner", publicKey }),
     ).rejects.toMatchObject({ status: 400, code: "user_ssh_key_invalid" });
+  });
+
+  it("leaves a malformed key stored earlier out of native routes", async () => {
+    const good = openSshKey("ssh-ed25519", "k".repeat(32));
+    await createUserSshKeyForUser({ userId: "key-owner", publicKey: good });
+    await env.DB.prepare(
+      "INSERT INTO user_ssh_keys (id, user_id, key_type, public_key_openssh, fingerprint_sha256, created_at, updated_at)" +
+        " VALUES ('truncated', 'key-owner', 'ssh-ed25519', ?1, 'SHA256:truncated', 1, 1)",
+    ).bind(openSshKey("ssh-ed25519", "k".repeat(31))).run();
+    const keys = await listUserAuthorizedSshKeysForNativeRoutes("key-owner");
+    expect(keys.map((key) => key.publicKeyOpenssh)).toEqual([good]);
   });
 });
 
