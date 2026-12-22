@@ -261,6 +261,27 @@ describe("/v2 pull API", () => {
     expect((await v2(machinePath(cached.manifest, "manifests/machine"), { token: personal })).status).toBe(404);
   });
 
+  it("grants a platform host both specs of a live revision, to renew its snapshots", async () => {
+    const db = drizzle(env.DB);
+    const pending = await spec("candidate");
+    const revision = (rev: string, learn: string, verify: string) => ({ scenarioId: "intar/web", rev, guestContract: 3, state: "verified" as const,
+      docJson: { machines: [{ name: "webserver", spec: learn, verify_spec: verify }] } as never });
+    await db.insert(scenarios).values({ id: "intar/web", namespace: "intar", slug: "web", scopeKey: "public", enabled: true, liveRev: "r1", candidateRev: "r2" });
+    await db.insert(scenarioRevisions).values([
+      revision("r1", learnSpec.digest, verifySpec.digest),
+      revision("r2", pending.digest, pending.digest),
+    ]);
+    const read = async (digest: string, token: string) => (await v2(`/v2/specs/blobs/${digest}`, { token })).status;
+    expect(await read(learnSpec.digest, platform)).toBe(200);
+    expect(await read(verifySpec.digest, platform)).toBe(200);
+    expect(await read(pending.digest, platform)).toBe(404);
+    expect(await read(verifySpec.digest, personal)).toBe(404);
+    const organizationHost = await registryToken(await seedHost("organization", "organization"));
+    expect(await read(verifySpec.digest, organizationHost)).toBe(404);
+    await env.DB.prepare("UPDATE scenarios SET enabled = 0").run();
+    expect(await read(verifySpec.digest, platform)).toBe(404);
+  });
+
   it("denies a personal host once its run's lease expires", async () => {
     await desire("personal", "personal", { vms: [desiredVm(learner.manifest, learnSpec.digest, Date.now() - 1)] });
     expect((await v2(machinePath(learner.manifest, "manifests/machine"), { token: personal })).status).toBe(404);
