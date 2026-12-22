@@ -93,8 +93,8 @@ lanes: {
 			"apps/web/.node-version",
 			"apps/web/public/_headers",
 			"apps/web/vitest.workers.config.ts",
-			"apps/web/wrangler.jsonc",
-			"apps/web/wrangler.local.jsonc",
+			"apps/web/cloudflare.config.ts",
+			"apps/web/workers/image-registry-cleanup/worker.config.ts",
 			"deploy/stargate/**",
 			"deploy/heliopolis/**",
 			"docs/public/_headers",
@@ -150,7 +150,7 @@ lanes: {
 		setup: [gha.#SetupRuntime, gha.#BunCache]
 		steps: ["install-js", "test.js", "build.js", "check-web-artifact"]
 		timeout: 30
-		dist: {path: "apps/web/dist", hidden: true, build: ["install-js", "build.js", "check-web-artifact"]}
+		dist: {path: "apps/web/.cloudflare/output", hidden: true, build: ["install-js", "build.js", "check-web-artifact"]}
 		inputs: [
 			".github/workflows/deploy.yml",
 			".github/actions/setup-runtime/**",
@@ -250,7 +250,7 @@ chromiumSmoke: {
 	name:      "Chromium smoke"
 	"runs-on": gha.runners.smol
 	container: {
-		image:   "mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
+		image:   "mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199"
 		options: "--ipc=host"
 	}
 	steps: [{

@@ -48,18 +48,6 @@ export function generateScenarioRunSshKeyDraft(input: {
   };
 }
 
-export async function insertScenarioRunSshKeyDrafts(
-  drafts: ScenarioRunSshKeyDraft[],
-  createdAt: number,
-): Promise<void> {
-  const rows = await prepareScenarioRunSshKeyRows(drafts, createdAt);
-  if (rows.length === 0) {
-    return;
-  }
-
-  await drizzle(env.DB).insert(scenarioRunSshKeys).values(rows);
-}
-
 export async function prepareScenarioRunSshKeyRows(
   drafts: ScenarioRunSshKeyDraft[],
   createdAt: number,

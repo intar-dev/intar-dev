@@ -1,8 +1,6 @@
 import { env } from "cloudflare:workers";
 import { appError, errorChainMatches } from "@/lib/app-error";
-import { createAppId } from "@/lib/id";
 import type {
-  HostResourceReservationState,
   RuntimeDomainKind,
   RuntimeExecutionState,
   RuntimeProviderKind,
@@ -20,48 +18,6 @@ export interface RuntimeVmSpec {
   cpuMillis: number;
   memoryMib: number;
   diskMib: number;
-}
-
-export interface RuntimeExecutionHandle {
-  executionId: string;
-  userId: string;
-  organizationId: string | null;
-  hostId: string | null;
-  providerKind: RuntimeProviderKind;
-  providerConnectionId: string | null;
-  domainKind: RuntimeDomainKind;
-  domainId: string;
-  generation: number;
-  sourceExecutionId: string | null;
-  checkpointId: string | null;
-  state: RuntimeExecutionState;
-  leaseExpiresAt: number | null;
-  createdAt: number;
-  vms: Array<RuntimeVmSpec & { runtimeVmId: string }>;
-  resources: {
-    cpuMillis: number;
-    memoryMib: number;
-    worstCaseDiskMib: number;
-  };
-}
-
-export interface CreateRuntimeExecutionInput {
-  executionId?: string;
-  userId: string;
-  organizationId?: string | null;
-  hostId?: string | null;
-  providerKind?: RuntimeProviderKind;
-  providerConnectionId?: string | null;
-  domainKind: RuntimeDomainKind;
-  domainId: string;
-  checkpointId?: string | null;
-  leaseExpiresAt?: number | null;
-  vms: RuntimeVmSpec[];
-  claimActiveSlot?: boolean;
-  reservationState?: HostResourceReservationState;
-  reservationExpiresAt?: number | null;
-  reservationResources?: RuntimeExecutionHandle["resources"];
-  now?: number;
 }
 
 interface RuntimeExecutionIdentityRow {
@@ -409,134 +365,6 @@ function scenarioRunRuntimeProjectionStatements(
   return statements;
 }
 
-export async function createRuntimeExecution(
-  input: CreateRuntimeExecutionInput,
-): Promise<RuntimeExecutionHandle> {
-  const executionId = normalizedOptionalId(input.executionId) ?? createAppId();
-  const userId = requiredId(input.userId, "userId");
-  const domainId = requiredId(input.domainId, "domainId");
-  const organizationId = normalizedOptionalId(input.organizationId);
-  const hostId = normalizedOptionalId(input.hostId);
-  const providerKind = input.providerKind ?? "agent_kvm";
-  const providerConnectionId = normalizedOptionalId(input.providerConnectionId);
-  validateProviderIdentity({
-    providerKind,
-    providerConnectionId,
-    hostId,
-    domainKind: input.domainKind,
-  });
-  const checkpointId = normalizedOptionalId(input.checkpointId);
-  const now = validTimestamp(input.now ?? Date.now(), "now");
-  const leaseExpiresAt = optionalTimestamp(
-    input.leaseExpiresAt,
-    "leaseExpiresAt",
-  );
-  const vms = prepareVmRows(executionId, input.vms);
-  const resources = sumResources(vms);
-  const reservationResources = prepareReservationResources(
-    input.reservationResources,
-    resources,
-  );
-  const reservationState = input.reservationState ?? "pending";
-  const reservationExpiresAt = optionalTimestamp(
-    input.reservationExpiresAt,
-    "reservationExpiresAt",
-  );
-
-  const statements: D1PreparedStatement[] = [
-    env.DB.prepare(
-      `INSERT INTO runtime_executions (
-        id, user_id, organization_id, host_id, provider_kind,
-        provider_connection_id, domain_kind, domain_id,
-        generation, source_execution_id, checkpoint_id, state,
-        lease_expires_at, archive_requested_at, ended_at, created_at, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, 'queued', ?, NULL, NULL, ?, ?)`,
-    ).bind(
-      executionId,
-      userId,
-      organizationId,
-      hostId,
-      providerKind,
-      providerConnectionId,
-      input.domainKind,
-      domainId,
-      checkpointId,
-      leaseExpiresAt,
-      now,
-      now,
-    ),
-    ...vms.map((vm) => runtimeVmInsert(vm, now)),
-  ];
-  if (hostId) {
-    statements.push(
-      resourceReservationInsert({
-        executionId,
-        hostId,
-        resources: reservationResources,
-        state: reservationState,
-        expiresAt: reservationExpiresAt,
-        now,
-      }),
-    );
-  }
-  if (input.claimActiveSlot === true) {
-    statements.push(
-      env.DB.prepare(
-        `INSERT INTO active_runtime_slots (user_id, execution_id, acquired_at)
-         VALUES (?, ?, ?)`,
-      ).bind(userId, executionId, now),
-    );
-  }
-
-  try {
-    const results = await env.DB.batch(statements);
-    if (changes(results[0]) !== 1) {
-      throw appError(
-        409,
-        "runtime_execution_authorization_changed",
-        "runtime provisioning is no longer authorized",
-      );
-    }
-  } catch (error) {
-    if (isActiveRuntimeSlotConflict(error)) {
-      throw activeRuntimeSlotConflict();
-    }
-    if (
-      errorChainMatches(
-        error,
-        /runtime_executions_domain_generation_uidx|UNIQUE constraint failed: runtime_executions\.domain_kind, runtime_executions\.domain_id, runtime_executions\.generation/,
-      )
-    ) {
-      throw appError(
-        409,
-        "runtime_generation_conflict",
-        "this runtime domain already has an initial generation",
-      );
-    }
-    throw error;
-  }
-
-  return {
-    executionId,
-    userId,
-    organizationId,
-    hostId,
-    providerKind,
-    providerConnectionId,
-    domainKind: input.domainKind,
-    domainId,
-    generation: 1,
-    sourceExecutionId: null,
-    checkpointId,
-    state: "queued",
-    leaseExpiresAt,
-    createdAt: now,
-    vms,
-    resources,
-  };
-}
-
 export async function releaseActiveRuntimeSlot(input: {
   executionId: string;
   expectedGeneration: number;
@@ -640,65 +468,6 @@ export async function archiveRuntimeExecution(input: {
     ).bind(endedAt, endedAt, endedAt, execution.id, input.expectedGeneration),
   ]);
   if (changes(results[3]) !== 1) {
-    throw runtimeGenerationStale(execution);
-  }
-}
-
-export async function updateRuntimeExecutionState(input: {
-  executionId: string;
-  expectedGeneration: number;
-  state: Exclude<RuntimeExecutionState, "archived">;
-  observedAt?: number;
-  leaseExpiresAt?: number | null;
-}): Promise<void> {
-  const execution = await requireCurrentRuntimeGeneration(
-    input.executionId,
-    input.expectedGeneration,
-  );
-  const observedAt = validTimestamp(
-    input.observedAt ?? Date.now(),
-    "observedAt",
-  );
-  const leaseExpiresAt =
-    input.leaseExpiresAt === undefined
-      ? execution.lease_expires_at
-      : optionalTimestamp(input.leaseExpiresAt, "leaseExpiresAt");
-  const result = await env.DB.prepare(
-    `UPDATE runtime_executions
-     SET state = ?,
-         lease_expires_at = ?,
-         archive_requested_at = CASE
-           WHEN ? = 'archiving' THEN coalesce(archive_requested_at, ?)
-           ELSE archive_requested_at
-         END,
-         ended_at = CASE
-           WHEN ? = 'failed' THEN coalesce(ended_at, ?)
-           ELSE ended_at
-         END,
-         updated_at = ?
-     WHERE id = ?
-       AND generation = ?
-       AND state NOT IN ('archived', 'failed')
-       AND NOT EXISTS (
-         SELECT 1 FROM runtime_executions newer
-         WHERE newer.domain_kind = runtime_executions.domain_kind
-           AND newer.domain_id = runtime_executions.domain_id
-           AND newer.generation > runtime_executions.generation
-       )`,
-  )
-    .bind(
-      input.state,
-      leaseExpiresAt,
-      input.state,
-      observedAt,
-      input.state,
-      observedAt,
-      observedAt,
-      execution.id,
-      input.expectedGeneration,
-    )
-    .run();
-  if (changes(result) !== 1) {
     throw runtimeGenerationStale(execution);
   }
 }
@@ -884,165 +653,6 @@ async function loadRuntimeExecutionIdentity(
     .first<RuntimeExecutionIdentityRow>();
 }
 
-function validateProviderIdentity(input: {
-  providerKind: RuntimeProviderKind;
-  providerConnectionId: string | null;
-  hostId: string | null;
-  domainKind: RuntimeDomainKind;
-}): void {
-  if (input.providerConnectionId !== null) {
-    throw appError(
-      400,
-      "runtime_provider_identity_invalid",
-      "agent runtimes cannot reference an external provider connection",
-    );
-  }
-}
-
-function runtimeVmInsert(
-  vm: RuntimeVmSpec & { runtimeVmId: string; executionId: string },
-  now: number,
-): D1PreparedStatement {
-  return env.DB.prepare(
-    `INSERT INTO runtime_vms (
-       id, execution_id, vm_id, ordinal, runtime_vm_name, image_digest,
-       spec_digest, kino_digest, cpu_millis, memory_mib, disk_mib, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(
-    vm.runtimeVmId,
-    vm.executionId,
-    vm.vmId,
-    vm.ordinal,
-    vm.runtimeVmName,
-    vm.imageDigest,
-    vm.specDigest,
-    vm.kinoDigest,
-    vm.cpuMillis,
-    vm.memoryMib,
-    vm.diskMib,
-    now,
-    now,
-  );
-}
-
-function resourceReservationInsert(input: {
-  executionId: string;
-  hostId: string;
-  resources: RuntimeExecutionHandle["resources"];
-  state: HostResourceReservationState;
-  expiresAt: number | null;
-  now: number;
-}): D1PreparedStatement {
-  return env.DB.prepare(
-    `INSERT INTO host_resource_reservations (
-       execution_id, host_id, cpu_millis, memory_mib, worst_case_disk_mib,
-       state, expires_at, released_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-  ).bind(
-    input.executionId,
-    input.hostId,
-    input.resources.cpuMillis,
-    input.resources.memoryMib,
-    input.resources.worstCaseDiskMib,
-    input.state,
-    input.expiresAt,
-    input.now,
-    input.now,
-  );
-}
-
-function prepareVmRows(executionId: string, input: RuntimeVmSpec[]) {
-  if (!Array.isArray(input) || input.length === 0) {
-    throw invalidRuntimeInput("a runtime execution requires at least one VM");
-  }
-  const vmIds = new Set<string>();
-  const ordinals = new Set<number>();
-  const runtimeNames = new Set<string>();
-  return input.map((candidate) => {
-    const vmId = requiredId(candidate.vmId, "vms[].vmId");
-    const runtimeVmName = requiredId(
-      candidate.runtimeVmName,
-      "vms[].runtimeVmName",
-    );
-    const ordinal = nonNegativeInteger(candidate.ordinal, "vms[].ordinal");
-    if (
-      vmIds.has(vmId) ||
-      ordinals.has(ordinal) ||
-      runtimeNames.has(runtimeVmName)
-    ) {
-      throw invalidRuntimeInput(
-        "runtime VM ids, ordinals, and runtime names must be unique",
-      );
-    }
-    vmIds.add(vmId);
-    ordinals.add(ordinal);
-    runtimeNames.add(runtimeVmName);
-    return {
-      vmId,
-      ordinal,
-      runtimeVmName,
-      imageDigest: requiredId(candidate.imageDigest, "vms[].imageDigest"),
-      specDigest: requiredId(candidate.specDigest, "vms[].specDigest"),
-      kinoDigest: requiredId(candidate.kinoDigest, "vms[].kinoDigest"),
-      cpuMillis: positiveInteger(candidate.cpuMillis, "vms[].cpuMillis"),
-      memoryMib: positiveInteger(candidate.memoryMib, "vms[].memoryMib"),
-      diskMib: positiveInteger(candidate.diskMib, "vms[].diskMib"),
-      runtimeVmId: createAppId(),
-      executionId,
-    };
-  });
-}
-
-function sumResources(
-  vms: Array<Pick<RuntimeVmSpec, "cpuMillis" | "memoryMib" | "diskMib">>,
-): RuntimeExecutionHandle["resources"] {
-  const resources = vms.reduce(
-    (total, vm) => ({
-      cpuMillis: total.cpuMillis + vm.cpuMillis,
-      memoryMib: total.memoryMib + vm.memoryMib,
-      worstCaseDiskMib: total.worstCaseDiskMib + vm.diskMib,
-    }),
-    { cpuMillis: 0, memoryMib: 0, worstCaseDiskMib: 0 },
-  );
-  for (const [name, value] of Object.entries(resources)) {
-    if (!Number.isSafeInteger(value) || value <= 0) {
-      throw invalidRuntimeInput(`${name} total is outside the supported range`);
-    }
-  }
-  return resources;
-}
-
-function prepareReservationResources(
-  input: RuntimeExecutionHandle["resources"] | undefined,
-  vmResources: RuntimeExecutionHandle["resources"],
-): RuntimeExecutionHandle["resources"] {
-  if (!input) return vmResources;
-  const resources = {
-    cpuMillis: positiveInteger(
-      input.cpuMillis,
-      "reservationResources.cpuMillis",
-    ),
-    memoryMib: positiveInteger(
-      input.memoryMib,
-      "reservationResources.memoryMib",
-    ),
-    worstCaseDiskMib: positiveInteger(
-      input.worstCaseDiskMib,
-      "reservationResources.worstCaseDiskMib",
-    ),
-  };
-  if (
-    resources.cpuMillis < vmResources.cpuMillis ||
-    resources.memoryMib < vmResources.memoryMib ||
-    resources.worstCaseDiskMib < vmResources.worstCaseDiskMib
-  ) {
-    throw invalidRuntimeInput(
-      "reservationResources cannot be smaller than the runtime VM resources",
-    );
-  }
-  return resources;
-}
-
 async function rejectIfGenerationRaced(
   execution: RuntimeExecutionIdentityRow,
   expectedGeneration: number,
@@ -1122,15 +732,6 @@ function validTimestamp(value: number, name: string): number {
   return nonNegativeInteger(value, name);
 }
 
-function optionalTimestamp(
-  value: number | null | undefined,
-  name: string,
-): number | null {
-  return value === null || value === undefined
-    ? null
-    : validTimestamp(value, name);
-}
-
 function invalidRuntimeInput(message: string) {
   return appError(400, "runtime_execution_invalid", message);
 }
@@ -1158,7 +759,7 @@ async function encryptRuntimePrivateKey(input: {
   };
 }
 
-async function runtimeEncryptionKey(): Promise<CryptoKey> {
+export async function runtimeEncryptionKey(): Promise<CryptoKey> {
   const secret = env.SCENARIO_RUN_KEY_ENCRYPTION_SECRET?.trim();
   if (!secret) {
     throw appError(
@@ -1188,7 +789,7 @@ function runtimeKeyContext(input: {
   );
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
+export function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let index = 0; index < bytes.length; index += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
@@ -1196,7 +797,7 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const output = new Uint8Array(bytes.length);
   output.set(bytes);
   return output.buffer;

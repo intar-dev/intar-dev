@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { REMOVAL_MIGRATION_IDX } from "./apply-removal-migration";
 import {
   applyGeneratedMigrations,
   generatedMigrationBatch,
@@ -17,6 +16,8 @@ import {
 
 /** Every committed generated migration, in journal order. */
 const COMMITTED_COUNT = expectedGeneratedD1Schema().committedMigrationCount;
+/** The schema before 0013_amused_kinsey_walden. */
+const REMOVAL_MIGRATION_IDX = 13;
 /** The schema before personal-metal fields and credential generations. */
 const APPENDED_IDX = 19;
 
@@ -73,6 +74,7 @@ describe("generated migration apply", () => {
         "0055_careful_tomas",
         "0056_fuzzy_black_tarantula",
         "0057_supreme_madame_masque",
+        "0058_massive_excalibur",
       ]);
     } finally {
       fixture.database.close(false);
@@ -85,7 +87,7 @@ describe("generated migration apply", () => {
       const client = fixture.client;
       // Populated production-shaped data: a live run and its execution. A
       // runtime VM row is not kept: the epoch removal refuses one, because the
-      // old row has no image digests (rehearse-removal-migration.test.ts).
+      // old row has no image digests.
       client.database
         .query(
           "INSERT INTO user (id, name, email) VALUES ('u1', 'User', 'u@example.test')",
@@ -151,6 +153,7 @@ describe("generated migration apply", () => {
         "0055_careful_tomas",
         "0056_fuzzy_black_tarantula",
         "0057_supreme_madame_masque",
+        "0058_massive_excalibur",
       ]);
 
       const evidence = await applyGeneratedMigrations(client);

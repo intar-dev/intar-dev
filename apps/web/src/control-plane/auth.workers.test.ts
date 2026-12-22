@@ -2,6 +2,7 @@
 
 import { env } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/d1";
+import { SignJWT } from "jose";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   handleAgentBootstrap,
@@ -14,6 +15,7 @@ import {
   agentHosts,
   user,
 } from "@/db/schema";
+import { encodeBase64Url } from "@/lib/base64url";
 import { resetD1Database } from "@/test/d1-migrations";
 import {
   ensureFixtureMember,
@@ -96,6 +98,53 @@ describe("agent JWT secret validation", () => {
         role: "agent",
       },
     });
+  });
+
+  it("answers 401 to every malformed, foreign or untimely token", async () => {
+    const hostId = "host-malformed-token";
+    await seedBootstrapToken(hostId, "bootstrap-token");
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      credential_generation: 1, organization_id: null, iss: "intar-agent-bridge", aud: "agent-connect",
+      sub: hostId, iat: now, nbf: now, exp: now + 60, jti: "token-1",
+    };
+    const sign = (payload: Record<string, unknown>, header = { alg: "HS256", typ: "JWT" }) =>
+      new SignJWT(payload).setProtectedHeader(header).sign(new TextEncoder().encode(STRONG_SECRET.padEnd(64, "0")));
+    const encode = (value: unknown) => encodeBase64Url(new TextEncoder().encode(JSON.stringify(value)));
+    const runtimeEnv = agentEnv(STRONG_SECRET.padEnd(64, "0"));
+    const status = async (token: string) => {
+      const verified = await requireVerifiedAgentRequest(new Request("http://localhost/agent/connect", {
+        headers: { authorization: `Bearer ${token}` },
+      }), runtimeEnv, hostId);
+      return verified.ok ? 200 : verified.response.status;
+    };
+    const valid = await sign(claims);
+    expect(await status(valid)).toBe(200);
+    const [, payload, signature] = valid.split(".");
+
+    const refused: Record<string, string> = {
+      "not a token": "garbage",
+      "null header": `${encode(null)}.${payload}.${signature}`,
+      "alg none": `${encode({ alg: "none", typ: "JWT" })}.${payload}.`,
+      "alg none with a signature": `${encode({ alg: "none", typ: "JWT" })}.${payload}.${signature}`,
+      "wrong alg": await sign(claims, { alg: "HS512", typ: "JWT" }),
+      "wrong typ": await sign(claims, { alg: "HS256", typ: "at+jwt" }),
+      "extra segment": `${valid}.extra`,
+      "changed payload": valid.replace(payload!, encode({ ...claims, exp: now + 3_600 })),
+      expired: await sign({ ...claims, exp: now }),
+      "nbf in the future": await sign({ ...claims, nbf: now + 30 }),
+      "wrong issuer": await sign({ ...claims, iss: "other" }),
+      "wrong audience": await sign({ ...claims, aud: "intar-registry" }),
+      "several audiences": await sign({ ...claims, aud: ["agent-connect", "other"] }),
+      "generation zero": await sign({ ...claims, credential_generation: 0 }),
+    };
+    for (const claim of ["sub", "iat", "nbf", "exp", "jti", "credential_generation"]) {
+      refused[`no ${claim}`] = await sign({ ...claims, [claim]: undefined });
+    }
+    const statuses = Object.fromEntries(
+      await Promise.all(Object.entries(refused).map(async ([name, token]) => [name, await status(token)])),
+    );
+    expect(statuses).toEqual(Object.fromEntries(Object.keys(refused).map((name) => [name, 401])));
   });
 
   it("authenticates organization credentials independently of the creator", async () => {

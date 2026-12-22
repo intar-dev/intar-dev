@@ -12,7 +12,6 @@ import {
   clearArtifactUpload,
   decodePathSegment,
   ensureArtifactStates,
-  inspectExistingArtifactManifestRetry,
   initializeArtifactUpload,
   jsonResponse,
   LOCAL_ARCHIVE_PREFIX,
@@ -76,10 +75,6 @@ const MAX_TIMELINE_SESSIONS = 500;
 // The archive has one raw recording plus two rendered files per terminal
 // session. Leave room for that complete 3 + (2 * 500) manifest.
 const MAX_BEGIN_ARTIFACTS = 1024;
-// A bounded exception lets an agent which registered its archive before this
-// limit was deployed retry the exact same manifest. It never reserves new
-// rows, and the 2 MiB request cap remains the primary memory bound.
-const MAX_LEGACY_BEGIN_RETRY_ARTIFACTS = 4_096;
 const MAX_BEGIN_REQUEST_BYTES = 2 * 1024 * 1024;
 // A learner's computer is not an operator's host: what the desktop app may
 // store for a local run is bounded before a byte is taken. It sends replay
@@ -316,14 +311,13 @@ async function handleBeginRunUpload(
   const artifactPayload = body.artifacts ?? [];
   if (
     !Array.isArray(artifactPayload) ||
-    artifactPayload.length > MAX_LEGACY_BEGIN_RETRY_ARTIFACTS
+    artifactPayload.length > MAX_BEGIN_ARTIFACTS
   ) {
     return jsonResponse({ error: "invalid artifacts payload" }, 400);
   }
-  const oversizedManifestRetry = artifactPayload.length > MAX_BEGIN_ARTIFACTS;
   const artifacts = normalizeArtifactInputs(
     artifactPayload,
-    MAX_LEGACY_BEGIN_RETRY_ARTIFACTS,
+    MAX_BEGIN_ARTIFACTS,
   );
   if (artifacts === null) {
     return jsonResponse({ error: "invalid artifacts payload" }, 400);
@@ -347,34 +341,6 @@ async function handleBeginRunUpload(
   // that silently ignored the request field.
   const archiveProgressVersion =
     body.archiveProgressVersion === 1 && writer.kind === "agent" ? 1 : undefined;
-
-  if (oversizedManifestRetry) {
-    // The post-deploy compatibility path never reserves or changes manifest
-    // rows. It accepts a complete exact match in every ledger that owns this
-    // VM, so an oversized request can never extend a manifest.
-    const retry = await inspectExistingArtifactManifestRetry({
-      db,
-      runVm,
-      artifacts,
-    });
-    if (retry.status === "exact") {
-      if (runVm.artifactWritesSealed && !retry.allUploaded) {
-        return artifactWritesSealedResponse();
-      }
-      if (!runVm.artifactWritesSealed) {
-        await transitionRunVmToArchiving(db, runVm, Date.now(), {
-          recordArchiveProgress: archiveProgressVersion === 1,
-        });
-      }
-      return runBeginSuccessResponse(runVm, archiveProgressVersion);
-    }
-    return retry.status === "absent" || retry.status === "new_reservation"
-      ? jsonResponse({ error: "invalid artifacts payload" }, 400)
-      : jsonResponse(
-          { error: "artifact manifest does not match existing upload" },
-          409,
-        );
-  }
 
   if (runVm.artifactWritesSealed) {
     const existingArtifacts = await loadArtifactStatesForRunVm(db, runVm);

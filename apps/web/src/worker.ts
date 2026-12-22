@@ -1,4 +1,5 @@
 import { traceOperation } from "@/lib/tracing";
+import { purgeExpiredCredentials } from "@/lib/auth";
 import { recordSecurityResponse } from "@/lib/security-events";
 import { handle } from "@astrojs/cloudflare/handler";
 import { handleAgentBootstrap, handleAgentConnect } from "@/control-plane/auth";
@@ -126,7 +127,7 @@ export default {
     const response = await traceOperation("app.handle", () => handle(securedRequest.request, env, ctx));
     return respond(response);
   },
-  async scheduled(_controller, env) {
+  async scheduled(controller, env) {
     // Planned control-plane maintenance must be database-independent. Cron work
     // is part of the same maintenance fence as HTTP traffic; otherwise a minute
     // tick can issue or mutate runtimes while the control plane is fenced.
@@ -168,6 +169,20 @@ export default {
           error: error instanceof Error ? error.message : String(error),
         }),
       );
+    }
+    // Once a day: expires_at has no index, so each purge scans its tables.
+    const tick = new Date(controller.scheduledTime);
+    if (tick.getUTCHours() === 3 && tick.getUTCMinutes() === 17) {
+      try {
+        await purgeExpiredCredentials(env.DB);
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            event: "expired_credential_purge_failed",
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      }
     }
   },
 } satisfies ExportedHandler<Cloudflare.Env>;

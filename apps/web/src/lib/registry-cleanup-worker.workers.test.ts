@@ -267,6 +267,33 @@ describe("image registry cleanup worker", () => {
     expect(await objectExists(ORPHAN_KEY)).toBe(true);
   });
 
+  it("drops pipeline sessions a month after they expired, in a delete pass only", async () => {
+    await resetD1Database();
+    await resetCollectorFixture();
+    await env.DB.prepare(
+      `INSERT INTO scenario_sources
+         (scope_key, github_installation_id, github_repository_id, github_repository, default_branch, mode)
+       VALUES ('public', 1, 1, 'intar/scenarios', 'main', 'push')`,
+    ).run();
+    const day = 24 * 60 * 60 * 1000;
+    for (const age of [29, 31]) {
+      await env.DB.prepare(
+        `INSERT INTO pipeline_upload_sessions
+           (id, token_hash, scope_key, github_repository_id, github_repository, ref, sha, rev,
+            run_id, run_attempt, runner_environment, job_workflow_sha, expires_at)
+         VALUES (?1, ?1, 'public', 1, 'intar/scenarios', 'refs/heads/main', 'sha', 'rev',
+            '1', 1, 'github-hosted', 'sha', ?2)`,
+      ).bind(`expired-${age}`, Date.now() - age * day).run();
+    }
+    const ids = async () => (await env.DB.prepare("SELECT id FROM pipeline_upload_sessions ORDER BY id")
+      .all<{ id: string }>()).results.map((row) => row.id);
+
+    await runScheduled();
+    expect(await ids()).toEqual(["expired-29", "expired-31"]);
+    await runScheduled({ REGISTRY_CLEANUP_MODE: "delete" });
+    expect(await ids()).toEqual(["expired-29"]);
+  });
+
   it("reaches the real collector through the parent gate while maintenance is off", async () => {
     await resetD1Database();
     await resetCollectorFixture();

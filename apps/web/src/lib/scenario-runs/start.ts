@@ -26,8 +26,6 @@ import {
 import { deleteStargateRoute, stargateRouteTtlMs } from "@/lib/stargate";
 import { parseRunState } from "./storage";
 
-export { deterministicRuntimeVmName } from "./runtime-vm-name";
-
 export const HOST_HEARTBEAT_TTL_MS = 90_000;
 
 export type ScenarioRouteType =
@@ -303,16 +301,6 @@ async function loadEligibleScenarioLaunchHosts(
     );
 
   return candidates;
-}
-
-/** Compatibility entry point for callers that only need pressure. */
-export async function loadScenarioCapacityPressure(
-  userId: string,
-  now = Date.now(),
-  organizationId: string | null = null,
-): Promise<number | null> {
-  return (await loadScenarioCapacity(userId, now, organizationId))
-    .capacityPressure;
 }
 
 /** Sums usable fleet resources after reservations; pressure still includes disk. */

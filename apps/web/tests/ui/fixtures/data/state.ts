@@ -25,7 +25,6 @@ function makeHost() {
       lastHeartbeatAt: new Date(FIXED_NOW - 20_000).toISOString(),
       agentVersion: "0.8.0",
       activeSessionId: "bridge-session-1",
-      inventoryVmCount: 1,
     },
     actualState: {
       appliedDesiredVersion: 42,
@@ -664,7 +663,6 @@ export function createMockApiState(input?: {
               connected: true,
               lastHeartbeatAt: new Date(FIXED_NOW - minute).toISOString(),
               agentVersion: "0.1.0",
-              inventoryVmCount: 2,
             },
             recentRuns: [],
           },

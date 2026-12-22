@@ -2,7 +2,7 @@ import { beforeEach, expect, it } from "vitest";
 import { agentHosts, member, organization, user } from "@/db/schema";
 import { drizzle, env, seedHost, stateReport, resetHostRuntimeTestDatabase } from "@/control-plane/host-runtime-do/test-fixtures";
 import { persistHostReport } from "./personal-host-readiness";
-import { loadScenarioCapacity, loadScenarioCapacityPressure } from "./scenario-runs/start";
+import { loadScenarioCapacity } from "./scenario-runs/start";
 import { metalAdmissionSql } from "./metal-placement";
 
 beforeEach(async () => {
@@ -58,7 +58,6 @@ it("combines accessible pools in both catalogs, independent of placement prefere
   };
   for (const orgId of [null, "org"]) {
     expect(await loadScenarioCapacity("learner", undefined, orgId)).toEqual(combined);
-    expect(await loadScenarioCapacityPressure("learner", undefined, orgId)).toBe(63);
   }
   await env.DB.prepare("UPDATE organization SET metal_placement = 'platform' WHERE id = 'org'").run();
   await env.DB.prepare("UPDATE user SET metal_placement = 'personal' WHERE id = 'learner'").run();

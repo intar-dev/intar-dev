@@ -17,7 +17,10 @@ const post = (origin: string) =>
   } as never);
 
 describe("telemetry relay", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
   it("forwards only the body, never the visitor's IP, agent or cookies", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 202 }));
@@ -39,6 +42,17 @@ describe("telemetry relay", () => {
 
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBe("30");
+  });
+
+  it("gives up on a collector that does not answer", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort());
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) =>
+      init.signal?.aborted ? Promise.reject(init.signal.reason) : new Promise(() => {}));
+
+    const response = await post("https://intar.dev");
+
+    expect(response.status).toBe(502);
+    expect(timeout).toHaveBeenCalledWith(5_000);
   });
 
   it("sends nothing outside production", async () => {

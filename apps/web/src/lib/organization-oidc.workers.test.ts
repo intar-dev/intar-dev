@@ -23,6 +23,7 @@ import { resetD1Database } from "@/test/d1-migrations";
 import {
   deleteOrganizationOidc,
   getOrganizationOidc,
+  refreshOrganizationOidcVerification,
   registerOrganizationOidc,
   setOrganizationOidcPolicy,
   verifyOrganizationOidcDomain,
@@ -132,6 +133,28 @@ describe("organization OIDC public client registration", () => {
     expect(result.issuer).toBe("https://login.example.test/");
     expect(result.scopes).toEqual(["openid", "email", "profile"]);
     expect(result.allowExternalEmailSignups).toBe(false);
+  });
+
+  it("keeps the current DNS token when a new one can't be stored", async () => {
+    const registered = await registerOrganizationOidc(registration());
+    await env.DB.prepare(
+      `CREATE TRIGGER refuse_verification BEFORE INSERT ON verification
+       BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+    ).run();
+    try {
+      await expect(
+        refreshOrganizationOidcVerification({
+          organizationId: ORGANIZATION_ID,
+          baseUrl: registration().baseUrl,
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await env.DB.prepare("DROP TRIGGER refuse_verification").run();
+    }
+    const kept = await drizzle(env.DB).select().from(verification);
+    expect(kept.map((row) => row.value)).toEqual([
+      registered.verification?.value,
+    ]);
   });
 
   it("records a platform admin's approval for other email domains", async () => {

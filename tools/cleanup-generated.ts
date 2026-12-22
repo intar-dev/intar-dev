@@ -7,6 +7,7 @@ const repositoryRoot = resolve(import.meta.dir, "..");
 const generatedPaths = [
   ".work",
   "apps/web/.astro",
+  "apps/web/.cloudflare/output",
   "apps/web/dist",
 ] as const;
 

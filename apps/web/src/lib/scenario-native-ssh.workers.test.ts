@@ -5,7 +5,6 @@ import { buildInitialRunState } from "@/lib/run-state";
 
 const mocks = vi.hoisted(() => ({
   loadRunRow: vi.fn(),
-  loadHostTerminalAddress: vi.fn(),
   listUserAuthorizedSshKeysForNativeRoutes: vi.fn(),
   loadScenarioRunSshKey: vi.fn(),
   issueStargateTerminalSession: vi.fn(),
@@ -24,7 +23,6 @@ vi.mock("@/lib/account-route-issuance", () => ({
 }));
 vi.mock("@/lib/scenario-runs/storage", () => ({
   loadRunRow: mocks.loadRunRow,
-  loadHostTerminalAddress: mocks.loadHostTerminalAddress,
   updateRunState: vi.fn(),
   fromDbRow: vi.fn(),
   toScenarioRunRecord: vi.fn(),
@@ -70,7 +68,6 @@ describe("scenario native SSH authorization", () => {
     });
     mocks.attachReadyScenarioTerminalTargets.mockResolvedValue("not_ready");
     mocks.loadRunRow.mockResolvedValue(readyRunRow());
-    mocks.loadHostTerminalAddress.mockResolvedValue(null);
     mocks.loadScenarioRunSshKey.mockResolvedValue({
       privateKeyOpenssh: "PRIVATE KEY",
     });

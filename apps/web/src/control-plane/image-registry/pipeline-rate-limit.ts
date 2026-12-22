@@ -12,7 +12,7 @@ import { jsonResponse } from "./shared";
 export const PIPELINE_RATE_LIMIT_RETRY_SECONDS = 10;
 
 /** The routes a pipeline's push spends storage reads and writes on. */
-const LIMITED_PATH = /^\/registry\/v1\/(?:(?:blobs|manifests)\/[^/]+|builds\/[^/]+\/result)$/;
+const LIMITED_PATH = /^\/registry\/v1\/(?:(?:blobs|manifests)\/[^/]+|(?:builds|clusters)\/[^/]+\/result)$/;
 
 /**
  * Bounds how fast a scenario repository's pipeline calls the registry

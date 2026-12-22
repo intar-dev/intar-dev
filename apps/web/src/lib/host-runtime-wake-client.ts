@@ -1,4 +1,4 @@
-const HOST_RUNTIME_WAKE_TIMEOUT_MS = 10_000;
+export const HOST_RUNTIME_WAKE_TIMEOUT_MS = 10_000;
 
 /**
  * Worker-runtime client that is safe to import from Node validation modules.
@@ -48,7 +48,7 @@ export async function tryWakeHostRuntimeViaNamespace(
   }
 }
 
-async function withTimeout<T>(
+export async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   message: string,

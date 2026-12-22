@@ -1,18 +1,5 @@
 export type ScenarioHostRole = "agent" | "builder";
 
-export function resolveRequestedHostRole(
-  input: unknown,
-  fallback: ScenarioHostRole = "agent",
-): ScenarioHostRole {
-  if (input === "builder") {
-    return "builder";
-  }
-  if (input === "agent") {
-    return "agent";
-  }
-  return fallback;
-}
-
 export function isReportedHostRoleAllowed(
   reportedRole: ScenarioHostRole,
   persistedRole: ScenarioHostRole,

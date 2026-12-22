@@ -7,6 +7,7 @@ import {
   type RunFixtureState,
 } from "./data";
 import { sessionFor } from "./sessions";
+import type { HeliopolisUsage } from "@/control-plane/image-registry/heliopolis";
 import type { PublicCourseDetail } from "@/lib/public-courses";
 
 /** What the public catalog routes answer: this repository's sample course and a second one. */
@@ -1549,6 +1550,18 @@ export function createMockApiServer(initial: MockApiState): MockApiServer {
             url.searchParams.get("includeArchiveSummaries") !== "0",
           ),
         );
+        return;
+      }
+      if (pathname === "/api/admin/registry-usage" && method === "GET") {
+        const usage: HeliopolisUsage = {
+          stored: 187_904_819_200,
+          images: {
+            [`sha256:${"a".repeat(64)}`]: 3_435_973_837,
+            [`sha256:${"b".repeat(64)}`]: 2_147_483_648,
+            [`sha256:${"c".repeat(64)}`]: 1_288_490_189,
+          },
+        };
+        await json(route, { usage });
         return;
       }
       if (pathname === "/api/servers/enrollments" && method === "POST") {

@@ -83,7 +83,7 @@ export async function verifySsoIntent(
   if (!encoded || !encodedSignature) return null;
 
   let payload: unknown;
-  let signature: Uint8Array;
+  let signature: Uint8Array<ArrayBuffer>;
   try {
     payload = JSON.parse(
       new TextDecoder().decode(decodeBase64Url(encoded)),
@@ -96,7 +96,7 @@ export async function verifySsoIntent(
   const validSignature = await crypto.subtle.verify(
     "HMAC",
     await intentKey(),
-    copyToArrayBuffer(signature),
+    signature,
     new TextEncoder().encode(`${INTENT_AUDIENCE}.${encoded}`),
   );
   if (
@@ -618,8 +618,3 @@ function requireIntentExpiry(value: number): number {
   return value;
 }
 
-function copyToArrayBuffer(value: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(value.byteLength);
-  copy.set(value);
-  return copy.buffer;
-}

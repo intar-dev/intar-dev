@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
-  echo "usage: tools/deploy/deploy-web.sh <wrangler-config> <database-id> <evidence.json>" >&2
+  echo "usage: tools/deploy/deploy-web.sh <worker.config.json> <database-id> <evidence.json>" >&2
   exit 64
 fi
 
@@ -12,12 +12,11 @@ readonly evidence="$3"
 readonly worker_name="intar-dev"
 readonly repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly deploy_label="${WEB_DEPLOY_LABEL:-standard}"
+readonly deploy_tag="web-${GITHUB_SHA:0:12}-${deploy_label}"
 readonly runtime_root="${RUNNER_TEMP:-/tmp}/intar-web-deploy-${GITHUB_RUN_ID:-local}-${deploy_label}"
 readonly before_deployment="${runtime_root}/before-deployment.json"
 readonly before_version="${runtime_root}/before-version.json"
 readonly before_health="${runtime_root}/before-health.json"
-readonly deploy_output="${runtime_root}/wrangler-deploy.ndjson"
-readonly deploy_result="${runtime_root}/wrangler-deploy.json"
 readonly after_deployment="${runtime_root}/after-deployment.json"
 readonly after_version="${runtime_root}/after-version.json"
 readonly propagation_attempts="${runtime_root}/propagation-attempts.ndjson"
@@ -33,27 +32,30 @@ test -n "${GITHUB_SHA:-}"
 test -n "${GITHUB_RUN_ID:-}"
 test -n "${GITHUB_RUN_ATTEMPT:-}"
 
-config_dir="$(cd "$(dirname "${config}")" && pwd)"
-assets_relative="$(jq -er '.assets.directory' "${config}")"
-assets_dir="$(cd "${config_dir}" && cd "${assets_relative}" && pwd)"
-favicon_path="${assets_dir}/favicon.svg"
+# <root>/.cloudflare/output/v1/workers/default/worker.config.json, the layout
+# `cf` reads from the directory it runs in.
+worker_dir="$(cd "$(dirname "${config}")" && pwd)"
+[[ "${worker_dir}" == */.cloudflare/output/v1/workers/default ]]
+readonly output_root="${worker_dir%/.cloudflare/output/v1/workers/default}"
+favicon_path="${worker_dir}/assets/favicon.svg"
 test -f "${favicon_path}"
 favicon_sha256="$(sha256sum "${favicon_path}" | cut -d ' ' -f 1)"
 [[ "${favicon_sha256}" =~ ^[0-9a-f]{64}$ ]]
 
 jq -e \
   --arg database_id "${database_id}" '
-    ([.d1_databases[]? | select(.binding == "DB")]) as $databases |
-    ($databases | length) == 1 and
-    $databases[0].database_id == $database_id and
-    ([.kv_namespaces[]? | select(.binding == "SESSION")] | length) == 0 and
-    .assets.run_worker_first == ["/api/*"] and
-    (.migrations | type) == "array" and
-    (.migrations | length) >= 1 and
-    (.migrations[-1].tag | type) == "string"
+    .name == "intar-dev" and
+    .env.DB.type == "d1" and
+    .env.DB.id == $database_id and
+    (.env | has("SESSION") | not) and
+    .assets.runWorkerFirst == ["/api/*"] and
+    ([.env[] | select(.type == "durable-object") | .exportName] | length) >= 1 and
+    (.exports as $exports |
+      all(.env[] | select(.type == "durable-object");
+        $exports[.exportName].storage == "sqlite"))
   ' "${config}" >/dev/null
 
-target_maintenance_value="$(jq -er '.vars.CONTROL_PLANE_MAINTENANCE // "off"' "${config}")"
+target_maintenance_value="$(jq -er '.env.CONTROL_PLANE_MAINTENANCE.value // "off"' "${config}")"
 case "${target_maintenance_value}" in
   on) target_mode=maintenance ;;
   off) target_mode=open ;;
@@ -172,45 +174,47 @@ case "${before_maintenance_value}" in
 esac
 probe_health before "${before_health}" "${before_mode}" false
 
-test ! -e "${deploy_output}"
-# The repository configuration is authoritative: a dashboard edit makes the
-# strict preflight compare response-only metadata and abort. The checks below
-# stay the guard: the exact DB binding, no SESSION binding, the required
-# secrets, and the deployed version with proven live health.
-WRANGLER_OUTPUT_FILE_PATH="${deploy_output}" \
-  bunx wrangler deploy \
-    --name "${worker_name}" \
-    --config "${config}" \
-    --tag "web-${GITHUB_SHA:0:12}-${deploy_label}" \
-    --message "Automatic web deployment for ${GITHUB_SHA}" \
-    --experimental-provision=false \
-    --autoconfig=false
-bun "${repository_root}/tools/deploy/wrangler-output.ts" \
-  "${deploy_output}" "${worker_name}" > "${deploy_result}"
-deployed_version_id="$(jq -er '.versionId' "${deploy_result}")"
-[[ "${deployed_version_id}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+# The repository configuration is authoritative, also over a dashboard edit,
+# hence --force. The checks below stay the guard: the exact DB binding, no
+# SESSION binding, the required secrets, and the deployed version with proven
+# live health. A live Durable Object, such as a host's connection, takes the
+# new code within 300 seconds instead of restarting at once. Maintenance
+# restarts it at once: old code must not reach D1 while migrations run.
+do_update=(--durable-objects-code-update-mode deferred --durable-objects-code-update-max-delay 300)
+if [ "${target_mode}" = maintenance ]; then
+  do_update=(--durable-objects-code-update-mode immediate)
+fi
+(cd "${output_root}" && bunx --no-install cf deploy --prebuilt --no-provision --force \
+  --worker "${worker_name}" \
+  "${do_update[@]}" \
+  --tag "${deploy_tag}" \
+  --message "Automatic web deployment for ${GITHUB_SHA}")
 
+# The version this run deployed is the new one that serves and carries its tag,
+# which is checked below.
+deployed_version_id=""
 active_version_proven=false
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
   bunx wrangler deployments status --name "${worker_name}" --json \
     > "${after_deployment}"
-  if jq -e --arg version_id "${deployed_version_id}" '
-    .versions | length == 1 and
-    .[0].version_id == $version_id and
-    .[0].percentage == 100
-  ' "${after_deployment}" >/dev/null; then
+  if deployed_version_id="$(jq -er --arg before "${before_version_id}" '
+    .versions | select(length == 1) | .[0] |
+    select(.percentage == 100 and .version_id != $before) | .version_id
+  ' "${after_deployment}")"; then
     active_version_proven=true
     break
   fi
   if [ "${attempt}" -lt 10 ]; then sleep 2; fi
 done
 test "${active_version_proven}" = true
+[[ "${deployed_version_id}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
 bunx wrangler versions view "${deployed_version_id}" \
   --name "${worker_name}" --json > "${after_version}"
 bun "${repository_root}/tools/deploy/worker-version.ts" \
   "${after_deployment}" "${after_version}" \
   "${database_id}" "${deployed_version_id}" >/dev/null
-jq -e '
+jq -e --arg tag "${deploy_tag}" '
+  .annotations["workers/tag"] == $tag and
   ([.resources.bindings[] | select(.name == "SESSION")] | length) == 0 and
   ([.resources.bindings[] | select(
     .type == "secret_text" and .name == "CONTROL_PLANE_MAINTENANCE_BYPASS_SECRET"
@@ -218,9 +222,6 @@ jq -e '
   ([.resources.bindings[] | select(.name == "BETTER_AUTH_TRUSTED_ORIGINS")]
     | length) == 0
 ' "${after_version}" >/dev/null
-jq -e --arg migration_tag "$(jq -er '.resources.script_runtime.migration_tag' "${after_version}")" '
-  .migrations[-1].tag == $migration_tag
-' "${config}" >/dev/null
 
 : > "${propagation_attempts}"
 propagation_proven=false
@@ -272,8 +273,7 @@ jq -n \
   --argjson propagation_retry_seconds "${propagation_retry_seconds}" \
   --argjson propagation_observed_attempt "${propagation_observed_attempt}" \
   --slurpfile before_health "${before_health}" \
-  --rawfile propagation_attempts_ndjson "${propagation_attempts}" \
-  --rawfile wrangler_deploy_ndjson "${deploy_output}" '
+  --rawfile propagation_attempts_ndjson "${propagation_attempts}" '
     {
       schema_version: 1,
       operation: "deploy-web",
@@ -296,8 +296,7 @@ jq -n \
       propagation_observed_attempt: $propagation_observed_attempt,
       live_health_proven: true,
       before_health: $before_health[0],
-      propagation_attempts_ndjson: $propagation_attempts_ndjson,
-      wrangler_deploy_ndjson: $wrangler_deploy_ndjson
+      propagation_attempts_ndjson: $propagation_attempts_ndjson
     }
   ' > "${evidence}"
 jq -e '
@@ -311,6 +310,5 @@ jq -e '
   .live_health_proven == true and
   .propagation_observed_consecutive_healthy >=
     .propagation_required_consecutive_healthy and
-  (.propagation_attempts_ndjson | contains("\"root_healthy\":true")) and
-  (.wrangler_deploy_ndjson | contains("\"type\":\"deploy\""))
+  (.propagation_attempts_ndjson | contains("\"root_healthy\":true"))
 ' "${evidence}" >/dev/null

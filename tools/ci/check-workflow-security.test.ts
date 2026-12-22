@@ -36,19 +36,16 @@ function check(
   writeFileSync(nodeVersion, "24.22.1\n");
   for (const path of [
     "docs/wrangler.jsonc",
-    "apps/web/wrangler.jsonc",
-    "apps/web/wrangler.local.jsonc",
+    "apps/web/cloudflare.config.ts",
+    "apps/web/workers/image-registry-cleanup/worker.config.ts",
+    "apps/web/vitest.workers.config.ts",
   ]) {
     const target = join(root, path);
     mkdirSync(join(target, ".."), { recursive: true });
-    writeFileSync(target, `{ "compatibility_date": "${compatibilityDate}" }\n`);
+    writeFileSync(target, path.endsWith(".ts")
+      ? `export default { compatibilityDate: "${compatibilityDate}" };\n`
+      : `{ "compatibility_date": "${compatibilityDate}" }\n`);
   }
-  const vitestConfig = join(root, "apps/web/vitest.workers.config.ts");
-  mkdirSync(join(vitestConfig, ".."), { recursive: true });
-  writeFileSync(
-    vitestConfig,
-    `export default { compatibilityDate: "${compatibilityDate}" };\n`,
-  );
   for (const path of [
     "apps/web/public/_headers",
     "docs/public/_headers",

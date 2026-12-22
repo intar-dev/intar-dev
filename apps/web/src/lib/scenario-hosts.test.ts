@@ -6,22 +6,9 @@ import {
   isHostUnreachable,
   isReportedHostRoleAllowed,
   isScenarioLaunchHost,
-  resolveRequestedHostRole,
 } from "@/lib/scenario-hosts";
 
 describe("scenario host launch eligibility", () => {
-  it("defaults new hosts to agent but preserves existing host roles when role is omitted", () => {
-    expect(resolveRequestedHostRole(undefined)).toBe("agent");
-    expect(resolveRequestedHostRole(null)).toBe("agent");
-    expect(resolveRequestedHostRole(undefined, "builder")).toBe("builder");
-  });
-
-  it("accepts only explicit supported host roles", () => {
-    expect(resolveRequestedHostRole("builder", "agent")).toBe("builder");
-    expect(resolveRequestedHostRole("agent", "builder")).toBe("agent");
-    expect(resolveRequestedHostRole("worker", "builder")).toBe("builder");
-  });
-
   it("requires bridge clients to report the persisted host role", () => {
     expect(isReportedHostRoleAllowed("builder", "builder")).toBe(true);
     expect(isReportedHostRoleAllowed("agent", "agent")).toBe(true);

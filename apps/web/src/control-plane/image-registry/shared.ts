@@ -1,3 +1,5 @@
+import { timingSafeEqual } from "node:crypto";
+
 export const textEncoder = new TextEncoder();
 
 export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -28,26 +30,7 @@ export function timingSafeHashEqual(
   expected: ArrayBuffer,
   actual: ArrayBuffer,
 ): boolean {
-  const subtle = crypto.subtle as SubtleCrypto & {
-    timingSafeEqual?: (
-      left: ArrayBuffer | ArrayBufferView,
-      right: ArrayBuffer | ArrayBufferView,
-    ) => boolean;
-  };
-  if (typeof subtle.timingSafeEqual === "function") {
-    return subtle.timingSafeEqual(expected, actual);
-  }
-
-  // Node's Web Crypto test runtime does not yet expose timingSafeEqual. Both
-  // inputs are fixed-size SHA-256 digests, so this loop preserves the same
-  // constant-work comparison without leaking the original token length.
-  const left = new Uint8Array(expected);
-  const right = new Uint8Array(actual);
-  let mismatch = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    mismatch |= left[index]! ^ right[index]!;
-  }
-  return mismatch === 0;
+  return timingSafeEqual(new Uint8Array(expected), new Uint8Array(actual));
 }
 
 export function isSafeBuildId(value: string): boolean {

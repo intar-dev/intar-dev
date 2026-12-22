@@ -8,7 +8,6 @@ import {
   SSO_INTENT_TTL_MS,
 } from "@/lib/organization-sso";
 import { SSO_ERROR_MESSAGES } from "@/lib/organization-sso-errors";
-import { copySetCookies } from "@/lib/response-cookies";
 
 export type OrganizationSsoStartIntent =
   | { kind: "sign-in"; providerId: string }
@@ -84,7 +83,9 @@ export async function startOrganizationSso(input: {
     throw new Error("Better Auth did not return an SSO redirect");
   }
   const responseHeaders = new Headers();
-  copySetCookies(authResponse.headers, responseHeaders);
+  for (const cookie of authResponse.headers.getSetCookie()) {
+    responseHeaders.append("set-cookie", cookie);
+  }
   return { redirectUrl: result.url, headers: responseHeaders };
 }
 

@@ -313,10 +313,6 @@ interface ArtifactManifestEntry {
   createdAt: number;
 }
 
-export type ExistingArtifactManifestRetry =
-  | { status: "exact"; allUploaded: boolean }
-  | { status: "absent" | "new_reservation" | "mismatch" };
-
 export async function markArtifactUploaded(
   input: Parameters<typeof markArtifactUploadedOnce>[0],
 ): Promise<void> {
@@ -846,115 +842,6 @@ export async function ensureArtifactStates(input: {
     throw batchError;
   }
   return { conflictOrdinal };
-}
-
-/**
- * Checks a previously persisted manifest without reserving or changing
- * anything. This is only used to keep an in-flight old agent retry working
- * after the new-request manifest ceiling was introduced.
- */
-export async function inspectExistingArtifactManifestRetry(input: {
-  db: ReturnType<typeof drizzle>;
-  runVm: ResolvedRunVm;
-  artifacts: ReadonlyArray<{
-    ordinal: number;
-    kind: string;
-    filename: string;
-    contentType: string;
-    sizeBytes: number;
-    sha256: string;
-  }>;
-}): Promise<ExistingArtifactManifestRetry> {
-  const manifest = buildArtifactManifest({
-    runVm: input.runVm,
-    artifacts: input.artifacts,
-    // The persisted timestamp is deliberately not part of idempotence.
-    // Retries must prove the immutable artifact identity and metadata only.
-    createdAt: 0,
-  });
-  const [runtimeRows, legacyRows] = await Promise.all([
-    loadRuntimeArtifactStatesForRunVm(input.db, input.runVm),
-    loadLegacyArtifactStatesForRunVm(input.db, input.runVm),
-  ]);
-  const requiresRuntime = input.runVm.runtimeVmId !== null;
-  const requiresLegacy = input.runVm.domainKind === "scenario";
-  const hasExistingArtifacts =
-    (requiresRuntime && runtimeRows.length > 0) ||
-    (requiresLegacy && legacyRows.length > 0);
-  if (!hasExistingArtifacts) {
-    return { status: "absent" };
-  }
-
-  const runtimeByOrdinal = new Map(
-    runtimeRows.map((artifact) => [artifact.ordinal, artifact]),
-  );
-  const legacyByOrdinal = new Map(
-    legacyRows.map((artifact) => [artifact.ordinal, artifact]),
-  );
-  const manifestByOrdinal = new Map(
-    manifest.map((artifact) => [artifact.ordinal, artifact]),
-  );
-  const storedRowsMatchRequest = (
-    rows: ReadonlyArray<SourceArtifactState>,
-  ): boolean =>
-    rows.every((stored) => {
-      const expected = manifestByOrdinal.get(stored.ordinal);
-      return (
-        expected !== undefined &&
-        artifactLedgerMatchesManifest(stored, expected)
-      );
-    });
-  const storedLedgersMatch =
-    !requiresRuntime ||
-    !requiresLegacy ||
-    (runtimeRows.length === legacyRows.length &&
-      runtimeRows.every((runtime) => {
-        const legacy = legacyByOrdinal.get(runtime.ordinal);
-        return legacy !== undefined && artifactLedgersMatch(runtime, legacy);
-      }));
-  // A matching shorter prefix is an attempt to extend a manifest. Keep the
-  // new-request ceiling absolute: report it as invalid instead of treating it
-  // as an existing-manifest conflict.
-  if (
-    (!requiresRuntime || runtimeRows.length < manifest.length) &&
-    (!requiresLegacy || legacyRows.length < manifest.length) &&
-    (!requiresRuntime || storedRowsMatchRequest(runtimeRows)) &&
-    (!requiresLegacy || storedRowsMatchRequest(legacyRows)) &&
-    storedLedgersMatch
-  ) {
-    return { status: "new_reservation" };
-  }
-  const runtimeMatches =
-    !requiresRuntime ||
-    (runtimeRows.length === manifest.length &&
-      manifest.every((expected) => {
-        const runtime = runtimeByOrdinal.get(expected.ordinal);
-        return (
-          runtime !== undefined &&
-          artifactLedgerMatchesManifest(runtime, expected)
-        );
-      }));
-  const legacyMatches =
-    !requiresLegacy ||
-    (legacyRows.length === manifest.length &&
-      manifest.every((expected) => {
-        const legacy = legacyByOrdinal.get(expected.ordinal);
-        return (
-          legacy !== undefined &&
-          artifactLedgerMatchesManifest(legacy, expected)
-        );
-      }));
-  const ledgersMatch = storedLedgersMatch;
-  if (!runtimeMatches || !legacyMatches || !ledgersMatch) {
-    return { status: "mismatch" };
-  }
-
-  return {
-    status: "exact",
-    allUploaded: [...runtimeRows, ...legacyRows].every(
-      (artifact) => artifact.uploadStatus === "uploaded",
-    ),
-  };
 }
 
 function buildArtifactManifest(input: {

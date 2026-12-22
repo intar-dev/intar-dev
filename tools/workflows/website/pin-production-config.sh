@@ -2,63 +2,38 @@
 # deploy.yml, job deploy-web, step "Pin and verify production configuration".
 cd apps/web
 set -euo pipefail
-config="${GITHUB_WORKSPACE}/apps/web/dist/server/wrangler.json"
+workers="${GITHUB_WORKSPACE}/apps/web/.cloudflare/output/v1/workers"
+config="${workers}/default/worker.config.json"
 test -f "${config}"
-database_id="$(jq -er '
-  [.d1_databases[] | select(.binding == "DB")] |
-  select(length == 1) | .[0].database_id
-' "${config}")"
+database_id="$(jq -er '.env.DB | select(.type == "d1") | .id' "${config}")"
 [[ "${database_id}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
-jq -e \
-  --arg database_id "${database_id}" '
-    ([.d1_databases[] | select(.binding == "DB")]) as $databases |
-    .name == "intar-dev" and
-    .vars.CONTROL_PLANE_MAINTENANCE == "off" and
-    ($databases | length) == 1 and
-    $databases[0].database_id == $database_id and
-    ([.kv_namespaces[]? | select(.binding == "SESSION")] | length) == 0 and
-    .assets.directory == "../client" and
-    .assets.run_worker_first == ["/api/*"]
-  ' "${config}" >/dev/null
+jq -e '
+  .name == "intar-dev" and
+  .env.CONTROL_PLANE_MAINTENANCE == {type: "text", value: "off"} and
+  (.env | has("SESSION") | not) and
+  .env.ASSETS.type == "assets" and
+  .assets.runWorkerFirst == ["/api/*"]
+' "${config}" >/dev/null
 # The workflow refs the source card shows are ones the Worker accepts.
 "${GITHUB_WORKSPACE}/tools/workflows/website/check-scenario-publish-refs.sh" "${config}"
-test -f "${GITHUB_WORKSPACE}/apps/web/dist/client/favicon.svg"
-test -f "${GITHUB_WORKSPACE}/apps/web/dist/client/_headers"
+test -f "${workers}/default/assets/favicon.svg"
+test -f "${workers}/default/assets/_headers"
 # The image registry cleanup worker is an auxiliary worker of this
 # site. Its built configuration travels in the same tested artifact,
 # so this lane refuses an artifact that lost it. Its mode is committed
-# in its wrangler.jsonc, and this release deploys that mode.
-cleanup_config="${GITHUB_WORKSPACE}/apps/web/dist/intar_dev_image_registry_cleanup/wrangler.json"
+# in its worker.config.ts, and this release deploys that mode.
+# deploy-registry-cleanup.sh checks the rest of it before it deploys.
+cleanup_config="${workers}/intar-dev-image-registry-cleanup/worker.config.json"
 test -f "${cleanup_config}"
-cleanup_mode="$(jq -er '.vars.REGISTRY_CLEANUP_MODE' "${cleanup_config}")"
+cleanup_mode="$(jq -er '.env.REGISTRY_CLEANUP_MODE.value' "${cleanup_config}")"
 case "${cleanup_mode}" in
   report-only|delete) ;;
   *) echo "the artifact's REGISTRY_CLEANUP_MODE must be report-only or delete" >&2; exit 1 ;;
 esac
-jq -e \
-  --arg database_id "${database_id}" \
-  --arg bucket_name "$(jq -er '
-    [.r2_buckets[] | select(.binding == "VM_IMAGE_REGISTRY_BUCKET")] |
-    select(length == 1) | .[0].bucket_name
-  ' "${config}")" \
-  --arg cron "17 */6 * * *" \
-  '
-    ([.d1_databases[]? | select(.binding == "DB")]) as $databases |
-    ([.r2_buckets[]? | select(.binding == "VM_IMAGE_REGISTRY_BUCKET")]) as $buckets |
-    (.name == "intar-dev-image-registry-cleanup") and
-    (($databases | length) == 1) and
-    ($databases[0].database_id == $database_id) and
-    (($buckets | length) == 1) and
-    ($buckets[0].bucket_name == $bucket_name) and
-    ($buckets[0].jurisdiction == "eu") and
-    (.triggers.crons == [$cron]) and
-    (((.routes // []) | length) == 0) and
-    ((.workers_dev // false) == false) and
-    ((.preview_urls // false) == false) and
-    (.assets == null) and
-    ((((.migrations // []) | length) == 0)) and
-    ((((.durable_objects.bindings // []) | length) == 0))
-  ' "${cleanup_config}" >/dev/null
+jq -e --slurpfile parent "${config}" '
+  .env.DB.id == $parent[0].env.DB.id and
+  .env.VM_IMAGE_REGISTRY_BUCKET == $parent[0].env.VM_IMAGE_REGISTRY_BUCKET
+' "${cleanup_config}" >/dev/null
 {
   printf 'DATABASE_ID=%s\n' "${database_id}"
   printf 'DEPLOYMENT_CONFIG=%s\n' "${config}"

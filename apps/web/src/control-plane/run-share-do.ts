@@ -994,6 +994,7 @@ async function purgeShareFromCache(
     `https://api.cloudflare.com/client/v4/zones/${zone}/purge_cache`,
     {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",

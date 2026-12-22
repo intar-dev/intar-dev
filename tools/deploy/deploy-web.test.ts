@@ -27,7 +27,9 @@ const DEPLOY_LIVENESS_TIMEOUT_MS = 20_000;
 interface RunOptions {
   beforeMaintenance?: boolean;
   deploySucceeds?: boolean;
+  deployedTag?: string;
   includeRetiredSessionBinding?: boolean;
+  omitDurableObjectExport?: boolean;
   retainRetiredSessionAfterDeploy?: boolean;
   targetHealthFailures?: number;
   targetMaintenance?: boolean;
@@ -45,17 +47,16 @@ function runDeployment(options: RunOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), "intar-web-deploy-test-"));
   const bin = join(root, "bin");
   const runnerTemp = join(root, "runner");
-  const serverDir = join(root, "dist", "server");
-  const clientDir = join(root, "dist", "client");
+  const workerDir = join(root, ".cloudflare/output/v1/workers/default");
+  const assetsDir = join(workerDir, "assets");
   const state = join(root, "state");
   const targetHealthCount = join(root, "target-health-count");
-  const config = join(serverDir, "wrangler.json");
-  const favicon = join(clientDir, "favicon.svg");
+  const config = join(workerDir, "worker.config.json");
+  const favicon = join(assetsDir, "favicon.svg");
   const evidence = join(root, "evidence.json");
   mkdirSync(bin, { recursive: true });
   mkdirSync(runnerTemp, { recursive: true });
-  mkdirSync(serverDir, { recursive: true });
-  mkdirSync(clientDir, { recursive: true });
+  mkdirSync(assetsDir, { recursive: true });
   writeFileSync(state, beforeVersionId);
   writeFileSync(targetHealthCount, "0");
   writeFileSync(favicon, '<svg xmlns="http://www.w3.org/2000/svg"/>\n');
@@ -63,18 +64,16 @@ function runDeployment(options: RunOptions = {}) {
     config,
     JSON.stringify({
       name: "intar-dev",
-      d1_databases: [{ binding: "DB", database_id: databaseId }],
-      ...(includeRetiredSessionBinding
-        ? { kv_namespaces: [{ binding: "SESSION", id: "retired" }] }
-        : {}),
-      assets: { directory: "../client", run_worker_first: ["/api/*"] },
-      vars: {
-        CONTROL_PLANE_MAINTENANCE: targetMaintenance ? "on" : "off",
+      assets: { runWorkerFirst: ["/api/*"] },
+      env: {
+        DB: { type: "d1", id: databaseId },
+        ...(includeRetiredSessionBinding ? { SESSION: { type: "kv", id: "retired" } } : {}),
+        CONTROL_PLANE_MAINTENANCE: { type: "text", value: targetMaintenance ? "on" : "off" },
+        HOST_RUNTIME: { type: "durable-object", worker: "intar-dev", exportName: "HostRuntimeDO" },
       },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["AgentBridgeDO"] },
-        { tag: "v4", deleted_classes: ["AgentBridgeDO"] },
-      ],
+      exports: options.omitDurableObjectExport
+        ? {}
+        : { HostRuntimeDO: { type: "durable-object", storage: "sqlite" } },
     }),
   );
 
@@ -83,6 +82,7 @@ function runDeployment(options: RunOptions = {}) {
     bunx,
     `#!/usr/bin/env bash
 set -u
+[ "$1" != --no-install ] || shift
 shift
 if [ "$1 $2" = "deployments status" ]; then
   current="$(<"$MOCK_STATE")"
@@ -94,17 +94,15 @@ if [ "$1 $2" = "versions view" ]; then
   version="$3"
   if [ "$version" = "$BEFORE_VERSION_ID" ]; then maintenance="$BEFORE_MAINTENANCE"; else maintenance="$TARGET_MAINTENANCE"; fi
   if [ "$version" = "$BEFORE_VERSION_ID" ] || [ "$MOCK_RETAIN_RETIRED_SESSION" = true ]; then retired_session='[{"type":"kv_namespace","name":"SESSION","namespace_id":"retired"}]'; else retired_session='[]'; fi
-  jq -cn --arg id "$version" --arg db "$DATABASE_ID" --arg do_id "$DO_NAMESPACE_ID" --arg maintenance "$maintenance" --argjson retired_session "$retired_session" '{id:$id,resources:{bindings:([{type:"d1",name:"DB",id:$db}] + $retired_session + [{type:"durable_object_namespace",name:"HOST_RUNTIME",namespace_id:$do_id,class_name:"HostRuntimeDO"},{type:"secret_text",name:"CONTROL_PLANE_MAINTENANCE_BYPASS_SECRET"},{type:"plain_text",name:"CONTROL_PLANE_MAINTENANCE",text:(if $maintenance == "true" then "on" else "off" end)}]),script_runtime:{migration_tag:"v4"}}}'
+  jq -cn --arg id "$version" --arg db "$DATABASE_ID" --arg do_id "$DO_NAMESPACE_ID" --arg maintenance "$maintenance" --argjson retired_session "$retired_session" --arg tag "$MOCK_DEPLOYED_TAG" '{id:$id,annotations:{"workers/tag":$tag},resources:{bindings:([{type:"d1",name:"DB",id:$db}] + $retired_session + [{type:"durable_object_namespace",name:"HOST_RUNTIME",namespace_id:$do_id,class_name:"HostRuntimeDO"},{type:"secret_text",name:"CONTROL_PLANE_MAINTENANCE_BYPASS_SECRET"},{type:"plain_text",name:"CONTROL_PLANE_MAINTENANCE",text:(if $maintenance == "true" then "on" else "off" end)}])}}'
   exit 0
 fi
 if [ "$1" = "deploy" ]; then
+  [ -f .cloudflare/output/v1/workers/default/worker.config.json ] || exit 93
+  printf '%s' "$*" > "$MOCK_STATE.deploy-args"
   printf '%s' "$DEPLOYED_VERSION_ID" > "$MOCK_STATE"
-  if [ "$MOCK_DEPLOY_SUCCEEDS" = true ]; then
-    jq -cn --arg id "$DEPLOYED_VERSION_ID" '{type:"deploy",version:1,worker_name:"intar-dev",worker_name_overridden:false,worker_tag:"worker-tag",version_id:$id,targets:["https://intar.dev"]}' > "$WRANGLER_OUTPUT_FILE_PATH"
-    exit 0
-  fi
-  jq -cn '{type:"command-failed",version:1}' > "$WRANGLER_OUTPUT_FILE_PATH"
-  exit 42
+  [ "$MOCK_DEPLOY_SUCCEEDS" = true ] || exit 42
+  exit 0
 fi
 exit 90
 `,
@@ -116,7 +114,6 @@ exit 90
     `#!/usr/bin/env bash
 set -u
 case "$1" in
-  *wrangler-output.ts) jq -cn --arg id "$DEPLOYED_VERSION_ID" '{versionId:$id}' ;;
   *worker-version.ts) exit 0 ;;
   *) exit 91 ;;
 esac
@@ -198,6 +195,7 @@ esac
         MOCK_TARGET_HEALTH_COUNT: targetHealthCount,
         MOCK_TARGET_HEALTH_FAILURES: String(targetHealthFailures),
         MOCK_DEPLOY_SUCCEEDS: String(deploySucceeds),
+        MOCK_DEPLOYED_TAG: options.deployedTag ?? `web-${"a".repeat(12)}-standard`,
         MOCK_RETAIN_RETIRED_SESSION: String(retainRetiredSessionAfterDeploy),
         BEFORE_VERSION_ID: beforeVersionId,
         DEPLOYED_VERSION_ID: deployedVersionId,
@@ -216,6 +214,9 @@ esac
   return {
     result,
     state: readFileSync(state, "utf8"),
+    deployArgs: existsSync(`${state}.deploy-args`)
+      ? readFileSync(`${state}.deploy-args`, "utf8")
+      : "",
     evidence: parsedEvidence,
     runtime: join(runnerTemp, "intar-web-deploy-12345-standard"),
     cleanup: () => rmSync(root, { recursive: true, force: true }),
@@ -224,12 +225,9 @@ esac
 
 describe("automatic web deployment", () => {
   it("deploys the repository configuration with no rollback path", () => {
-    expect(script).toContain("bunx wrangler deploy");
-    expect(script).toContain('--config "${config}"');
-    expect(script).not.toContain("--strict");
+    expect(script).toContain("bunx --no-install cf deploy --prebuilt --no-provision --force");
+    expect(script).toContain('--worker "${worker_name}"');
     expect(script).not.toContain("--secrets-file");
-    expect(script).toContain("--experimental-provision=false");
-    expect(script).toContain("--autoconfig=false");
     expect(script).not.toContain("wrangler versions upload");
     expect(script).not.toContain("wrangler versions deploy");
     expect(script).not.toMatch(/rollback|restore_previous/iu);
@@ -270,6 +268,26 @@ describe("automatic web deployment", () => {
     }
   });
 
+  it("rejects a configuration that binds a Durable Object it does not export", () => {
+    const run = runDeployment({ omitDurableObjectExport: true });
+    try {
+      expect(run.result.status).not.toBe(0);
+      expect(run.state).toBe(beforeVersionId);
+    } finally {
+      run.cleanup();
+    }
+  });
+
+  it("rejects a new version that another deploy made", () => {
+    const run = runDeployment({ deployedTag: "web-bbbbbbbbbbbb-standard" });
+    try {
+      expect(run.result.status).not.toBe(0);
+      expect(run.evidence).toBeNull();
+    } finally {
+      run.cleanup();
+    }
+  });
+
   it("rejects a deployed version that retains the SESSION binding", () => {
     const run = runDeployment({ retainRetiredSessionAfterDeploy: true });
     try {
@@ -286,6 +304,8 @@ describe("automatic web deployment", () => {
     try {
       expect(maintenance.result.status).toBe(0);
       expect(maintenance.evidence).toMatchObject({ target_mode: "maintenance" });
+      // Old Durable Object code must not reach D1 while migrations run.
+      expect(maintenance.deployArgs).toContain("--durable-objects-code-update-mode immediate");
     } finally {
       maintenance.cleanup();
     }
@@ -293,6 +313,7 @@ describe("automatic web deployment", () => {
     const open = runDeployment({ beforeMaintenance: true });
     try {
       expect(open.result.status).toBe(0);
+      expect(open.deployArgs).toContain("--durable-objects-code-update-mode deferred");
       expect(open.evidence).toMatchObject({
         target_mode: "open",
         before_health: { expected_mode: "maintenance", healthy: true },

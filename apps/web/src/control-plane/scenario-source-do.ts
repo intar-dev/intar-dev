@@ -41,12 +41,10 @@ import { markRunVmsAbsentInDesiredState, revokeScenarioRunRoutes } from "@/lib/s
 import {
   DEPLOY_JOB_STORAGE_KEY, DEPLOY_JOB_WAIT_MS, driveDeployJob, type DeployJob, type DeployJobDeps,
 } from "@/lib/source-deploy-job";
-import { backfillBehaviourDigests } from "@/lib/machine-builds";
 import { sourceCompileDigest } from "@/lib/scenario-contract/source-bundle";
 import {
   admitInternalRegistryOperation,
 } from "@/lib/image-registry-admission";
-import { CUTOVER_WIPED_SQL } from "@/lib/run-admission-gate";
 import {
   closeDisconnectedPipelineSessions,
   failDisconnectedPipelineCommits,
@@ -223,17 +221,6 @@ async function tickScenarioSource(
       event: "pipeline_revisions_maintenance_failed", scope_key: scopeKey, error: String(error),
     }));
     again = true;
-  }
-  // The rows from before revisions had a behaviour digest (#454), some a
-  // pass. It asks for no pass of its own: the next poll does the next ones,
-  // and a pass asked for here would stretch the wait of a real retry. Like
-  // the step above, a fault here stops nothing else.
-  try {
-    await backfillBehaviourDigests(env, scopeKey);
-  } catch (error) {
-    console.error(JSON.stringify({
-      event: "behaviour_digest_backfill_failed", scope_key: scopeKey, error: String(error),
-    }));
   }
 
   const now = Date.now();
@@ -500,7 +487,6 @@ async function claim(step: Step, head: HeadRow, now: number): Promise<CommitRow 
       ${now}, ${now}
     FROM scenario_sources WHERE scope_key = ${step.scopeKey} AND mode = 'pull'
       AND head_sha = ${head.sha} AND ${scenarioSourceBindingPredicate()}
-      AND NOT ${sql.raw(CUTOVER_WIPED_SQL)}
     ON CONFLICT (scope_key, rev, purpose) DO UPDATE SET state = 'fetching', via = 'pull',
       claimed_attempt = attempt, detail = NULL, diagnostics_json = NULL,
       updated_at = excluded.updated_at
@@ -672,7 +658,9 @@ async function ingestSourceBundleRow(step: Step, rev: string): Promise<WriteOutc
     owner: { kind: "system", id: `source:${step.scopeKey}` },
   });
   if (!admitted.ok) return "retry";
-  let outcome: "ok" | "error" | "unknown" = "unknown";
+  // An ingest can be repeated and the next try does so: one that threw must
+  // not hold the sweep the way an inconclusive write does.
+  let outcome: "ok" | "error" = "error";
   try {
     const refused = await ingestSourceBundle(step.env, {
       organizationId: step.organizationId,

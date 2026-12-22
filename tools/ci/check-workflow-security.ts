@@ -42,8 +42,8 @@ const BUN_VERSION = "1.4.4";
 const WORKER_COMPATIBILITY_DATE = "2026-08-20";
 const WORKER_COMPATIBILITY_FILES = [
   "docs/wrangler.jsonc",
-  "apps/web/wrangler.jsonc",
-  "apps/web/wrangler.local.jsonc",
+  "apps/web/cloudflare.config.ts",
+  "apps/web/workers/image-registry-cleanup/worker.config.ts",
   "apps/web/vitest.workers.config.ts",
 ] as const;
 

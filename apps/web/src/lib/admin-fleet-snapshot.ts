@@ -200,14 +200,6 @@ export async function loadAdminFleetSnapshot(params: {
       lastInventoryAt: agentHosts.lastInventoryAt,
       activeSessionId: agentHosts.activeSessionId,
       agentVersion: agentHosts.agentVersion,
-      // Do the small JSON operation inside D1. Returning inventory_json would
-      // transfer and parse every host's complete VM inventory on each poll.
-      inventoryVmCount: sql<number>`case
-        when ${agentHosts.inventoryJson} is null then 0
-        when json_valid(${agentHosts.inventoryJson}) = 0 then 0
-        when json_type(${agentHosts.inventoryJson}, '$.vms') <> 'array' then 0
-        else coalesce(json_array_length(${agentHosts.inventoryJson}, '$.vms'), 0)
-      end`,
       createdAt: agentHosts.createdAt,
       updatedAt: agentHosts.updatedAt,
       actualAppliedDesiredVersion: hostActualState.appliedDesiredVersion,
@@ -571,7 +563,6 @@ function serializeFleetHost(
     lastInventoryAt: number | null;
     activeSessionId: string | null;
     agentVersion: string | null;
-    inventoryVmCount: number | null;
     createdAt: number;
     updatedAt: number;
     actualAppliedDesiredVersion: number | null;
@@ -595,8 +586,6 @@ function serializeFleetHost(
     last_inventory_at: row.lastInventoryAt,
     active_session_id: row.activeSessionId,
     agent_version: row.agentVersion,
-    // The fleet query deliberately does not select the full inventory JSON.
-    inventory_json: null,
     created_at: row.createdAt,
     updated_at: row.updatedAt,
   };
@@ -621,7 +610,7 @@ function serializeFleetHost(
     scenarioEnabled: row.scenarioEnabled,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-    status: buildStoredBridgeStatus(hostRow, numberOrZero(row.inventoryVmCount)),
+    status: buildStoredBridgeStatus(hostRow),
     actualState,
   };
 }
@@ -1136,10 +1125,6 @@ function emptyFleetSnapshot(archiveOffset: number): AdminFleetSnapshot {
 
 function numberOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function numberOrZero(value: unknown): number {
-  return numberOrNull(value) ?? 0;
 }
 
 function readString(value: unknown): string | null {
