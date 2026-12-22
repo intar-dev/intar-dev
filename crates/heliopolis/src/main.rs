@@ -5,25 +5,18 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures_util::StreamExt as _;
-use heliopolis::{App, Settings, s3::Store, token::Verifier};
+use heliopolis::{App, Settings, store::Store, token::Verifier};
 
-/// Intar's OCI registry on S3.
+/// Intar's OCI registry.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
     /// Where to serve: plain HTTP, or HTTPS with `--tls-domain`.
     #[arg(long, env = "HELIOPOLIS_LISTEN", default_value = "127.0.0.1:5000")]
     listen: String,
-    #[arg(long, env = "HELIOPOLIS_S3_ENDPOINT")]
-    s3_endpoint: url::Url,
-    #[arg(long, env = "HELIOPOLIS_S3_BUCKET")]
-    s3_bucket: String,
-    #[arg(long, env = "HELIOPOLIS_S3_REGION", default_value = "us-east-1")]
-    s3_region: String,
-    #[arg(long, env = "HELIOPOLIS_S3_ACCESS_KEY_ID", hide_env_values = true)]
-    s3_access_key_id: String,
-    #[arg(long, env = "HELIOPOLIS_S3_SECRET_ACCESS_KEY", hide_env_values = true)]
-    s3_secret_access_key: String,
+    /// Registry directory on the mounted share.
+    #[arg(long, env = "HELIOPOLIS_STORAGE_DIR")]
+    storage_dir: PathBuf,
     /// PEM files of the Ed25519 keys tokens may be signed with.
     #[arg(
         long = "token-public-key",
@@ -84,12 +77,7 @@ async fn main() -> Result<()> {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
         })
         .collect::<Result<Vec<_>>>()?;
-    let store = Store::new(
-        args.s3_endpoint,
-        args.s3_bucket,
-        args.s3_region,
-        rusty_s3::Credentials::new(args.s3_access_key_id, args.s3_secret_access_key),
-    )?;
+    let store = Store::new(args.storage_dir).await?;
     let app = App::new(
         store,
         Verifier::new(&keys, &args.token_issuer, &args.token_audience)?,

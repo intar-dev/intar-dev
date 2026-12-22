@@ -8,7 +8,6 @@ import {
 } from "@/lib/runtime-executions";
 import { appError } from "@/lib/app-error";
 import {
-  hostActualState,
   runtimeVms,
   scenarioRunArtifacts,
   scenarioRuns,
@@ -160,6 +159,7 @@ export async function updateRunState(
 }
 
 export function fromDbRow(row: typeof scenarioRuns.$inferSelect) {
+  const state = parseRunState(row.stateJson);
   return {
     runId: row.runId,
     userId: row.userId,
@@ -191,7 +191,7 @@ export function fromDbRow(row: typeof scenarioRuns.$inferSelect) {
       solutionMarkdown: row.solutionMarkdown,
       solutionRevealedAt: row.solutionRevealedAt,
       solutionAssisted: row.solutionAssisted,
-      state: parseRunState(row.stateJson),
+      state,
       solvedAt: row.solvedAt,
     }),
     difficulty: scenarioRunDifficulty(row.runId, row.difficulty),
@@ -204,7 +204,7 @@ export function fromDbRow(row: typeof scenarioRuns.$inferSelect) {
     shareId: row.shareId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-    state: parseRunState(row.stateJson),
+    state,
   };
 }
 
@@ -430,21 +430,4 @@ export async function hydrateScenarioRunReplayArtifacts(
     vms,
     replayArtifacts: vms.flatMap((vm) => vm.replayArtifacts),
   };
-}
-
-export async function loadHostTerminalAddress(
-  hostId: string,
-): Promise<string | null> {
-  const db = drizzle(env.DB);
-  const rows = await db
-    .select({
-      report: hostActualState.reportJson,
-    })
-    .from(hostActualState)
-    .where(eq(hostActualState.hostId, hostId))
-    .limit(1);
-  const capacity = rows[0]?.report?.capacity;
-  return (
-    capacity?.primary_ipv4?.trim() || capacity?.primary_ipv6?.trim() || null
-  );
 }

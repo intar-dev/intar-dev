@@ -69,9 +69,12 @@ enum Deleting {
     Workshops,
 }
 
-/// The open Settings window, if there is one.
+/// Keep requests for the same window together while GPUI opens it.
 #[derive(Clone, Copy)]
-struct Open(WindowHandle<SettingsWindow>);
+enum Open {
+    Opening(Section),
+    Ready(WindowHandle<SettingsWindow>),
+}
 
 impl Global for Open {}
 
@@ -96,14 +99,21 @@ pub fn open(main: &Entity<Jumper>, section: Option<Section>, cx: &mut App) {
 }
 
 fn open_now(main: &Entity<Jumper>, section: Option<Section>, cx: &mut App) {
-    if let Some(Open(handle)) = cx.try_global::<Open>().copied() {
-        let shown = handle.update(cx, |settings, window, cx| {
-            settings.show(section.unwrap_or(settings.section), cx);
-            window.activate_window();
-        });
-        if shown.is_ok() {
+    match cx.try_global::<Open>().copied() {
+        Some(Open::Opening(pending)) => {
+            cx.set_global(Open::Opening(section.unwrap_or(pending)));
             return;
         }
+        Some(Open::Ready(handle)) => {
+            let shown = handle.update(cx, |settings, window, cx| {
+                settings.show(section.unwrap_or(settings.section), cx);
+                window.activate_window();
+            });
+            if shown.is_ok() {
+                return;
+            }
+        }
+        None => {}
     }
     let bounds = Bounds::centered(None, size(px(720.), px(500.)), cx);
     let options = WindowOptions {
@@ -119,18 +129,28 @@ fn open_now(main: &Entity<Jumper>, section: Option<Section>, cx: &mut App) {
         ..Default::default()
     };
     let main = main.clone();
+    cx.set_global(Open::Opening(section.unwrap_or(Section::Account)));
     let opened = cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| SettingsWindow::new(&main, cx));
-        view.update(cx, |settings, cx| {
-            settings.show(section.unwrap_or(Section::Account), cx)
-        });
         theme::apply(window, cx);
         window.activate_window();
         view
     });
-    if let Ok(handle) = opened {
-        cx.set_global(Open(handle));
-    }
+    cx.spawn(async move |cx| {
+        let result = opened.await;
+        cx.update(|cx| {
+            let Open::Opening(section) = cx.remove_global::<Open>() else {
+                return;
+            };
+            if let Ok(handle) = result {
+                cx.set_global(Open::Ready(handle));
+                let _ = handle.update(cx, |settings, _, cx| {
+                    settings.show(section, cx);
+                });
+            }
+        });
+    })
+    .detach();
 }
 
 impl SettingsWindow {

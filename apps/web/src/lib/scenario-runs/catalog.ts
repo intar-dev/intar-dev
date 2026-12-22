@@ -151,10 +151,7 @@ export async function listScenarioRunsForUser(params: {
   });
   const locations = await resolveScenarioCourseLocationsForUser({
     userId: params.userId,
-    targets: listedRuns.map((run) => ({
-      scenarioId: run.scenarioId,
-      organizationId: run.organizationId,
-    })),
+    targets: listedRuns.filter((run) => !courseLocationFromRunSnapshot(run)),
   });
   return listedRuns.map((run) => ({
     ...run,

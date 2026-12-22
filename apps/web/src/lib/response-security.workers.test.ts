@@ -1,7 +1,7 @@
 /// <reference types="@cloudflare/vitest-plugin/types" />
 
 import { describe, expect, it } from "vitest";
-import { hardenWorkerResponse, responseSecurity } from "./response-security";
+import { hardenWorkerResponse } from "./response-security";
 
 const productionEnv = {
   BETTER_AUTH_URL: "https://intar.dev",
@@ -22,10 +22,10 @@ describe("worker response security", () => {
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
     expect(response.headers.get("permissions-policy")).toBe(
-      responseSecurity.DEFAULT_PERMISSIONS_POLICY,
+      "accelerometer=(), autoplay=(), camera=(), clipboard-read=(), geolocation=(), gyroscope=(), microphone=(), payment=(), picture-in-picture=(), usb=()",
     );
     expect(response.headers.get("content-security-policy")).toBe(
-      responseSecurity.DEFAULT_CONTENT_SECURITY_POLICY,
+      "base-uri 'none'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob:",
     );
   });
 
@@ -57,7 +57,7 @@ describe("worker response security", () => {
     );
 
     expect(response.headers.get("cache-control")).toBe(
-      responseSecurity.API_CACHE_CONTROL,
+      "private, no-store, max-age=0",
     );
     expect(response.headers.get("pragma")).toBe("no-cache");
   });

@@ -27,7 +27,7 @@ describe("rehearsal entrypoint", () => {
           fakeApi,
           entrypoint,
           "--applied",
-          "53",
+          "58",
           "--evidence",
           evidencePath,
         ],
@@ -59,14 +59,12 @@ describe("rehearsal entrypoint", () => {
         preservedTables: number;
         preservedRows: number;
       };
-      // The baseline production serves, and the migration that drops what
-      // approval, rollback and play left.
-      expect(evidence.baselineTags).toHaveLength(53);
-      expect(evidence.appliedTags).toEqual(["0053_goofy_selene", "0054_moaning_grim_reaper", "0055_careful_tomas", "0056_fuzzy_black_tarantula", "0057_supreme_madame_masque", "0058_tired_inhumans"]);
-      expect(evidence.appliedMigrationCount).toBe(59);
-      expect(evidence.committedMigrationCount).toBe(59);
+      expect(evidence.baselineTags).toHaveLength(58);
+      expect(evidence.appliedTags).toEqual(["0058_massive_excalibur", "0059_blushing_joseph"]);
+      expect(evidence.appliedMigrationCount).toBe(60);
+      expect(evidence.committedMigrationCount).toBe(60);
       expect(evidence.foreignKeyViolations).toBe(0);
-      expect(evidence.droppedTables).toEqual(["organization_entitlements", "scenario_revision_holds"]);
+      expect(evidence.droppedTables).toEqual([]);
       expect(evidence.preservedRows).toBeGreaterThan(0);
 
       const log = JSON.parse(readFileSync(requestLog, "utf8")) as {
@@ -78,7 +76,7 @@ describe("rehearsal entrypoint", () => {
       // The disposable database is deleted in the entrypoint's finally block,
       // so the run leaves nothing behind.
       expect(log.requests.some((entry) => entry.startsWith("DELETE"))).toBe(true);
-      expect(log.ledgerRows).toBe(59);
+      expect(log.ledgerRows).toBe(60);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -1,7 +1,8 @@
+import { decodeJwt } from "jose";
 import { requireDesktopCaller } from "@/lib/desktop-channel";
 import { readRegistryAuth } from "@/lib/image-registry-admission";
 import { PIPELINE_SESSION_MAX_BYTES, readPipelineSessionToken } from "@/lib/pipeline-upload-sessions";
-import { decodeBase64Url, encodeBase64Url } from "@/lib/base64url";
+import { encodeBase64Url } from "@/lib/base64url";
 import { JWT_RE, audit, ociError, readGrant, readHostCredential, readLocalRunGrant } from "./oci";
 import { DIGEST_RE } from "./push";
 import { heliopolisEnabled } from "./heliopolis";
@@ -150,9 +151,8 @@ async function authenticate(request: Request, env: Cloudflare.Env): Promise<Prin
 
 /** The `exp` of the request's Bearer JWT, already verified. */
 async function agentExpiry(request: Request): Promise<number> {
-  const payload = (request.headers.get("authorization") ?? "").slice(7).trim().split(".")[1];
   try {
-    const exp = (JSON.parse(new TextDecoder().decode(decodeBase64Url(payload ?? ""))) as { exp?: unknown }).exp;
+    const { exp } = decodeJwt((request.headers.get("authorization") ?? "").slice(7).trim());
     return typeof exp === "number" ? exp : 0;
   } catch {
     return 0;

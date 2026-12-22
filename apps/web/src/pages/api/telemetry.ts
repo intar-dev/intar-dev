@@ -23,6 +23,7 @@ export const POST: APIRoute = async ({ request }) => {
       method: "POST",
       headers: { "content-type": "application/json", origin: "https://intar.dev" },
       body: await request.arrayBuffer(),
+      signal: AbortSignal.timeout(5_000),
     });
     const retryAfter = upstream.headers.get("retry-after");
     return new Response(null, {

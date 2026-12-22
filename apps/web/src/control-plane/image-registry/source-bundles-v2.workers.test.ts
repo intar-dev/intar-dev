@@ -24,7 +24,7 @@ import refusalsFixture from "@/generated/fixtures/scenario/bundle-refusals.json"
 import type { SourceBundleV2 } from "@/generated/contracts/source-bundle-v2";
 import sourceRefusalSchema from "@/generated/schemas/source-refusal-v1.schema.json";
 import { GITHUB_ACTIONS_ISSUER } from "@/lib/github-oidc";
-import { backfillBehaviourDigests, REVISION_REPLACED, settleScenarioRevisions } from "@/lib/machine-builds";
+import { REVISION_REPLACED, settleScenarioRevisions } from "@/lib/machine-builds";
 import {
   PIPELINE_REVISION_DEADLINE_MS,
   REVISION_PIPELINE_DEADLINE,
@@ -190,10 +190,11 @@ async function push(input: { repo?: 42 | 43; rev?: string; bundle?: Uint8Array<A
 }
 
 /** One alarm of the source DO of `scope`. */
-async function tick(scope: string) {
+async function tick(scope: string, overrides: Record<string, unknown> = {}) {
   const values: Record<string | symbol, unknown> = {
     GITHUB_APP_CLIENT_ID: testEnv.GITHUB_APP_CLIENT_ID,
     GITHUB_APP_PRIVATE_KEY: testEnv.GITHUB_APP_PRIVATE_KEY,
+    ...overrides,
   };
   const doEnv = new Proxy(env, {
     get: (target, key) => (Object.hasOwn(values, key) ? values[key] : Reflect.get(target, key)),
@@ -294,6 +295,23 @@ describe("v2 bundle ingest", () => {
     await expect(again.json()).resolves.toEqual({ ok: true, rev: rev(), queued: 0, assigned: [] });
     await tick("public");
     expect(await written()).toEqual(before);
+  });
+
+  it("leaves no hold on the sweep when an ingest throws, and the next try finishes it", async () => {
+    expect((await push()).status).toBe(202);
+    const failing = new Proxy(env.VM_IMAGE_REGISTRY_BUCKET, {
+      get(bucket, key) {
+        if (key === "put") return async () => { throw new Error("R2 is unavailable"); };
+        const value: unknown = Reflect.get(bucket, key);
+        return typeof value === "function" ? value.bind(bucket) : value;
+      },
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await tick("public", { VM_IMAGE_REGISTRY_BUCKET: failing });
+    expect((await written()).commits).toEqual([expect.objectContaining({ state: "ingesting" })]);
+    expect(await all("SELECT operation, outcome FROM image_registry_operation_writers")).toEqual([]);
+    await tick("public");
+    expect((await written()).commits).toEqual([expect.objectContaining({ state: "building" })]);
   });
 
   it("leaves the scope's course catalog as it was", async () => {
@@ -569,41 +587,6 @@ describe("a source whose pipeline builds its images", () => {
     });
     // Three digests of three things.
     expect(new Set(Object.values(settled!).slice(1)).size).toBe(4);
-    // The backfill gives a row what settle would have: both hash the stored document.
-    await env.DB.prepare("UPDATE scenario_revisions SET behaviour_digest = NULL").run();
-    expect(await backfillBehaviourDigests(env, "public")).toBe(false);
-    expect((await digests())[0]!.behaviour_digest).toBe(settled!.behaviour_digest);
-  });
-
-  it("gives the revisions from before a behaviour digest, a few a pass, and none to one still building", async () => {
-    await push();
-    await tick("public");
-    const doc = (await all("SELECT doc_json FROM scenario_revisions"))[0]!.doc_json as string;
-    // 210 old ready and verified revisions, one with a document of nothing, one building.
-    const old = (index: number, state: string, json: string) => env.DB.prepare(
-      `INSERT INTO scenario_revisions (scenario_id, rev, guest_contract, doc_json, state, created_at)
-       VALUES ('intar/broken-nginx', ?1, 3, ?2, ?3, 1)`,
-    ).bind(`old-${String(index).padStart(3, "0")}`, json, state);
-    await env.DB.batch(Array.from({ length: 80 }, (_, index) => old(index, index % 2 ? "ready" : "verified", doc)));
-    await env.DB.batch(Array.from({ length: 80 }, (_, index) => old(100 + index, "ready", doc)));
-    await env.DB.batch(Array.from({ length: 50 }, (_, index) => old(200 + index, "ready", doc)));
-    await old(98, "ready", "{}").run();
-    const without = async () => (await all(
-      "SELECT COUNT(*) AS n FROM scenario_revisions WHERE behaviour_digest IS NULL AND state IN ('ready', 'verified')",
-    ))[0]!.n;
-    expect(await without()).toBe(211);
-    expect(await backfillBehaviourDigests(env, "public")).toBe(true);
-    expect(await without()).toBe(11);
-    // Another scope's pass does none of this scope's.
-    expect(await backfillBehaviourDigests(env, `organization:${ORG}`)).toBe(false);
-    expect(await without()).toBe(11);
-    expect(await backfillBehaviourDigests(env, "public")).toBe(false);
-    expect(await without()).toBe(0);
-    const rows = await all("SELECT rev, state, behaviour_digest FROM scenario_revisions ORDER BY rev");
-    // Equal documents have equal digests; an empty one has its own; the building one waits.
-    expect(new Set(rows.filter((row) => String(row.rev).startsWith("old-") && row.rev !== "old-098").map((row) => row.behaviour_digest)).size).toBe(1);
-    expect(rows.find((row) => row.rev === "old-098")?.behaviour_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-    expect(rows.find((row) => row.state === "building")?.behaviour_digest).toBeNull();
   });
 
   it("keeps the producer a rev was first ingested with", async () => {

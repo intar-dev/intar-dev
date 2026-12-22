@@ -1,11 +1,11 @@
 import { isLocalHostId } from "@/lib/local-runs";
 import { env } from "cloudflare:workers";
 import {
+  HOST_RUNTIME_WAKE_TIMEOUT_MS,
   tryWakeHostRuntimeViaNamespace,
   wakeHostRuntimeViaNamespace,
+  withTimeout,
 } from "@/lib/host-runtime-wake-client";
-
-const HOST_RUNTIME_WAKE_TIMEOUT_MS = 10_000;
 
 export async function wakeHostRuntime(hostId: string): Promise<void> {
   // A local run's placeholder host has no runtime to wake.
@@ -42,27 +42,5 @@ export async function retireHostRuntime(hostId: string): Promise<void> {
     throw new Error(
       `host runtime retirement failed for ${hostId}: ${response.status}`,
     );
-  }
-}
-
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(message));
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
   }
 }

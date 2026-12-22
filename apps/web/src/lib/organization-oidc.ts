@@ -303,15 +303,17 @@ export async function refreshOrganizationOidcVerification(params: {
   }
   const now = Date.now();
   const identifier = verificationIdentifierFor(provider.providerId);
-  await db.delete(verification).where(eq(verification.identifier, identifier));
-  await db.insert(verification).values({
-    id: createAppId(),
-    identifier,
-    value: randomToken(),
-    expiresAt: new Date(now + VERIFICATION_TTL_MS),
-    createdAt: new Date(now),
-    updatedAt: new Date(now),
-  });
+  await db.batch([
+    db.delete(verification).where(eq(verification.identifier, identifier)),
+    db.insert(verification).values({
+      id: createAppId(),
+      identifier,
+      value: randomToken(),
+      expiresAt: new Date(now + VERIFICATION_TTL_MS),
+      createdAt: new Date(now),
+      updatedAt: new Date(now),
+    }),
+  ]);
   const view = await getOrganizationOidc(params);
   if (!view) throw new Error("OIDC provider disappeared after token refresh");
   return view;

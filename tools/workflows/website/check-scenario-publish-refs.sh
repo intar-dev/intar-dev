@@ -10,15 +10,15 @@
 set -euo pipefail
 config="$1"
 remote="${SCENARIO_PUBLISH_REMOTE:-origin}"
-shas=" $(jq -r '.vars.SCENARIO_PUBLISH_WORKFLOW_SHAS // ""' "${config}" | tr ',\n\t' '   ') "
+shas=" $(jq -r '.env.SCENARIO_PUBLISH_WORKFLOW_SHAS.value // ""' "${config}" | tr ',\n\t' '   ') "
 # The first ref is shown to every source the builder builds for, so it must
 # be there; the second is empty until the workflow's second version is out.
-if ! jq -e '(.vars.SCENARIO_PUBLISH_WORKFLOW_REF // "") != ""' "${config}" >/dev/null; then
+if ! jq -e '(.env.SCENARIO_PUBLISH_WORKFLOW_REF.value // "") != ""' "${config}" >/dev/null; then
   echo "the artifact names no scenario-publish workflow ref for the source card" >&2
   exit 1
 fi
 refs="$(jq -r '
-  [.vars.SCENARIO_PUBLISH_WORKFLOW_REF, .vars.SCENARIO_PUBLISH_PIPELINE_WORKFLOW_REF]
+  [.env.SCENARIO_PUBLISH_WORKFLOW_REF.value, .env.SCENARIO_PUBLISH_PIPELINE_WORKFLOW_REF.value]
   | map(select(. != null and . != "")) | unique | .[]
 ' "${config}")"
 while IFS= read -r ref; do

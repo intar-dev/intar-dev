@@ -2,8 +2,11 @@ import { env } from "cloudflare:workers";
 import type { VmActualStateV2 } from "@/generated/bridge";
 import { appError } from "@/lib/app-error";
 import {
+  bytesToBase64,
   recordRuntimeVmTerminalTarget,
   requireCurrentRuntimeGeneration,
+  runtimeEncryptionKey,
+  toArrayBuffer,
 } from "@/lib/runtime-executions";
 
 const textEncoder = new TextEncoder();
@@ -91,11 +94,11 @@ export async function encryptRuntimeVmAccessKey(input: {
   const ciphertext = await crypto.subtle.encrypt(
     {
       name: "AES-GCM",
-      iv: copyBuffer(iv),
-      additionalData: copyBuffer(accessKeyContext(input)),
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(accessKeyContext(input)),
     },
-    await encryptionKey(),
-    copyBuffer(textEncoder.encode(input.privateKeyOpenssh)),
+    await runtimeEncryptionKey(),
+    toArrayBuffer(textEncoder.encode(input.privateKeyOpenssh)),
   );
   return {
     ciphertextB64: bytesToBase64(new Uint8Array(ciphertext)),
@@ -252,32 +255,13 @@ async function decryptAccessKey(input: {
   const plaintext = await crypto.subtle.decrypt(
     {
       name: "AES-GCM",
-      iv: copyBuffer(base64ToBytes(input.ivB64)),
-      additionalData: copyBuffer(accessKeyContext(input)),
+      iv: toArrayBuffer(base64ToBytes(input.ivB64)),
+      additionalData: toArrayBuffer(accessKeyContext(input)),
     },
-    await encryptionKey(),
-    copyBuffer(base64ToBytes(input.ciphertextB64)),
+    await runtimeEncryptionKey(),
+    toArrayBuffer(base64ToBytes(input.ciphertextB64)),
   );
   return textDecoder.decode(plaintext);
-}
-
-async function encryptionKey(): Promise<CryptoKey> {
-  const secret = env.SCENARIO_RUN_KEY_ENCRYPTION_SECRET?.trim();
-  if (!secret) {
-    throw appError(
-      500,
-      "runtime_key_secret_missing",
-      "runtime credential encryption is not configured",
-    );
-  }
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    textEncoder.encode(secret),
-  );
-  return crypto.subtle.importKey("raw", digest, "AES-GCM", false, [
-    "encrypt",
-    "decrypt",
-  ]);
 }
 
 function accessKeyContext(input: {
@@ -289,14 +273,6 @@ function accessKeyContext(input: {
   return textEncoder.encode(
     `${input.executionId}\0${input.vmId}\0${input.runtimeVmName}\0${input.publicKeyOpenssh}`,
   );
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary);
 }
 
 function required(value: string, label: string): string {
@@ -325,10 +301,4 @@ function base64ToBytes(value: string): Uint8Array {
     output[index] = binary.charCodeAt(index);
   }
   return output;
-}
-
-function copyBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.length);
-  copy.set(bytes);
-  return copy.buffer;
 }

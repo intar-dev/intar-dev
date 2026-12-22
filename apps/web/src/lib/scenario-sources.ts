@@ -3,7 +3,6 @@
 // about where a repository may publish.
 import { env } from "cloudflare:workers";
 import { and, desc, eq, exists, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
-import { assertCutoverNotWiped, CUTOVER_WIPED_SQL } from "@/lib/run-admission-gate";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import {
@@ -59,7 +58,6 @@ import { imageKeptSql, KEPT_REVISIONS_CTE, keptBuildKeysCte } from "@/lib/kept-r
 import {
   PIPELINE_OPEN_SESSIONS_PER_SCOPE,
   PIPELINE_SESSION_WINDOW_MS,
-  PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW,
   pipelineScopeLimits,
 } from "@/lib/pipeline-upload-sessions";
 import { tryWakeHostRuntimeViaNamespace } from "@/lib/host-runtime-wake-client";
@@ -406,7 +404,7 @@ async function scenarioSourceUsage(scopeKey: string): Promise<ScenarioSourceUsag
   const rows = images?.results ?? [];
   return {
     openSessions: { used: Number(counted.open ?? 0), limit: PIPELINE_OPEN_SESSIONS_PER_SCOPE },
-    sessions: { used: Number(counted.opened ?? 0), limit: PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW },
+    sessions: { used: Number(counted.opened ?? 0), limit: limits.windowSessions },
     uploadedBytes: { used: Number(counted.bytes ?? 0), limit: limits.windowBytes },
     countedBytes: {
       used: rows.reduce((sum, row) => sum + (row.counted ? Number(row.size_bytes) : 0), 0),
@@ -1370,9 +1368,6 @@ export async function acceptScenarioSourceUpload(
   // A validate-only result has nothing left to do once it is claimed.
   const claimState = purpose === "validate" ? "validated" : "ingesting";
 
-  // Before staging: nothing lands in the wiped tables or the bucket. The
-  // claim's own predicate covers a wipe that starts after this read.
-  await assertCutoverNotWiped(workerEnv.DB);
   const staged = stagedSourceObjectPrefix(scope.key, rev, purpose);
   await Promise.all(
     files.map(([name, body, contentType]) =>
@@ -1402,7 +1397,7 @@ export async function acceptScenarioSourceUpload(
               rev, via, state, created_at, updated_at)
             SELECT ${createAppId()}, ${scope.key}, ${purpose}, ${input.sha},
               ${rev}, 'push', ${claimState}, ${now}, ${now}
-            WHERE ${headIsRev} AND NOT ${sql.raw(CUTOVER_WIPED_SQL)}
+            WHERE ${headIsRev}
             ON CONFLICT (scope_key, rev, purpose) DO UPDATE SET
               state = ${claimState}, via = 'push', attempt = attempt + 1,
               detail = NULL, diagnostics_json = NULL,

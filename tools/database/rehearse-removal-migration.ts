@@ -29,38 +29,12 @@ export interface RehearsalEvidence {
 }
 
 /**
- * The one table the pending migrations may rebuild. The rebuild copies rows
- * only when runtime_vms is empty, as the cutover wipe leaves it: before 0046
- * the table has no digest columns, so a leftover row fails the digest CHECK
- * and the whole batch rolls back. The deploy checks the wipe before
- * maintenance instead of relying on that.
- */
-export const REBUILT_TABLES: readonly string[] = ["runtime_vms"];
-
-/**
- * The tables the pending migrations may redefine, keeping every column and
- * every row: 0056 rebuilds workshop_grants to let `organization_id` be null,
- * for a grant from the public catalog (#586).
- */
-export const REDEFINED_TABLES: readonly string[] = ["workshop_grants"];
-
-/**
- * The columns the pending migrations may drop, by table; any other dropped
- * column fails the rehearsal. 0053 drops what approval, rollback and play
- * left (#494). Rows are compared in the columns that remain.
- */
-export const DROPPED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
-  scenario_sources: ["promotion", "promotion_after"],
-  scenarios: ["play"],
-};
-
-/**
  * Rehearses the pending generated migrations on a disposable database.
  *
  * The baseline is the committed prefix production reports, built with the same
  * atomic applier production uses, and the seed writes rows in the shape of
- * that baseline after the scenario wipe: only into its tables and columns,
- * since production may be several migrations behind. The pending set is then
+ * that baseline: only into its tables and columns, since production may be
+ * several migrations behind. The pending set is then
  * applied, the result is verified against the full committed schema, and
  * every table that survives must hold exactly the rows it held before, quoted
  * value for quoted value in the baseline's columns.
@@ -133,10 +107,11 @@ export async function snapshotTables(
 }
 
 /**
- * Every table present before the migrations must keep every column it had,
- * except the ones DROPPED_COLUMNS allows, and hold the rows it held, compared in those columns; a table whose columns
- * did not change must also keep its definition, unless it is a rebuilt or redefined one.
- * A table the migrations add must be empty.
+ * Every table present before the migrations must keep every column it had and
+ * hold the rows it held, compared in those columns; a table whose columns did
+ * not change must also keep its definition. A table the migrations add must be
+ * empty. Rows are compared before definitions, so a rebuild that cascades
+ * into other tables reports the rows it lost.
  */
 export function comparePreservedTables(
   before: ReadonlyMap<string, TableSnapshot>,
@@ -144,35 +119,29 @@ export function comparePreservedTables(
 ): Pick<RehearsalEvidence, "droppedTables" | "preservedTables" | "preservedRows"> {
   let preservedRows = 0;
   let preservedTables = 0;
+  const redefined: string[] = [];
   for (const [name, table] of after) {
     const earlier = before.get(name);
     if (!earlier) {
       if (table.rows.length > 0) throw new Error(`the migrations added rows to the new table ${name}`);
       continue;
     }
-    const rebuilt = REBUILT_TABLES.includes(name);
-    // A rebuilt table may lose columns, and a table may lose the columns
-    // DROPPED_COLUMNS names; its rows are compared in the ones it kept.
-    const kept = earlier.columns.flatMap((column, index) =>
-      table.columns.includes(column)
-        ? [index]
-        : rebuilt || DROPPED_COLUMNS[name]?.includes(column)
-          ? []
-          : [-1]);
-    if (kept.includes(-1)) throw new Error(`the migrations dropped a column of ${name}`);
-    const sameColumns = JSON.stringify(earlier.columns) === JSON.stringify(table.columns);
-    if (sameColumns && !rebuilt && !REDEFINED_TABLES.includes(name) && earlier.sql !== table.sql) {
-      throw new Error(`the migrations changed the definition of ${name}`);
+    if (!earlier.columns.every((column) => table.columns.includes(column))) {
+      throw new Error(`the migrations dropped a column of ${name}`);
     }
-    const project = (columns: readonly string[], rows: TableSnapshot["rows"]) => {
-      const indexes = kept.map((index) => columns.indexOf(earlier.columns[index]!));
-      return JSON.stringify(rows.map((row) => indexes.map((index) => row[index]!)).sort(compareRows));
-    };
-    if (project(earlier.columns, earlier.rows) !== project(table.columns, table.rows)) {
+    const indexes = earlier.columns.map((column) => table.columns.indexOf(column));
+    const rows = table.rows.map((row) => indexes.map((index) => row[index]!)).sort(compareRows);
+    if (JSON.stringify(earlier.rows) !== JSON.stringify(rows)) {
       throw new Error(`the migrations changed the rows of ${name}`);
+    }
+    if (JSON.stringify(earlier.columns) === JSON.stringify(table.columns) && earlier.sql !== table.sql) {
+      redefined.push(name);
     }
     preservedRows += table.rows.length;
     preservedTables += 1;
+  }
+  if (redefined.length > 0) {
+    throw new Error(`the migrations changed the definition of ${redefined.join(", ")}`);
   }
   return {
     droppedTables: [...before.keys()].filter((name) => !after.has(name)),
@@ -227,15 +196,14 @@ if (import.meta.main) {
 }
 
 /**
- * Rows in the shape of the production baseline after the scenario wipe: no
- * run or execution is left, while accounts, organizations, hosts, enrollment,
- * gates, registry state, sources, catalogs and the revision model's scenarios
- * remain. The retired scenario and build tables hold rows too, so the drop is
- * rehearsed on data rather than on empty tables.
+ * Rows in the shape of the production baseline: accounts, organizations,
+ * hosts, enrollment, gates, registry state, sources, catalogs and scenarios,
+ * and a finished run with a row in every table that a rebuild of its run,
+ * execution or VM would delete from or clear. No run is active, as the deploy
+ * requires before it migrates.
  *
  * With a `baseline`, a row goes only into a table it has, with only the
- * columns it has: a baseline before the revision model has none of its
- * tables, and some of its own tables lack columns added since.
+ * columns it has: production may lack tables and columns added since.
  */
 export function rehearsalSeedStatements(
   baseline?: ReadonlyMap<string, Pick<TableSnapshot, "columns">>,
@@ -248,7 +216,6 @@ export function rehearsalSeedStatements(
     "INSERT INTO verification (id, identifier, value, expires_at) VALUES ('verification-1', 'email', 'code', 9)",
     "INSERT INTO user_ssh_keys (id, user_id, key_type, public_key_openssh, fingerprint_sha256) VALUES ('ssh-key-1', 'user-1', 'ssh-ed25519', 'ssh-ed25519 AAAA', 'SHA256:abc')",
     "INSERT INTO organization (id, name, slug, created_at) VALUES ('org-1', 'Org', 'org', 1)",
-    "INSERT INTO organization_entitlements (organization_id) VALUES ('org-1')",
     "INSERT INTO member (id, organization_id, user_id, role, created_at) VALUES ('member-1', 'org-1', 'user-1', 'owner', 1)",
     "INSERT INTO invitation (id, organization_id, email, role, status, expires_at, inviter_id) VALUES ('invitation-1', 'org-1', 'invitee@example.test', 'member', 'pending', 9, 'user-1')",
     "INSERT INTO sso_provider (id, issuer, domain, user_id, provider_id, organization_id) VALUES ('sso-1', 'https://issuer.example.test', 'example.test', 'user-1', 'provider-1', 'org-1')",
@@ -266,24 +233,36 @@ export function rehearsalSeedStatements(
     "INSERT INTO host_enrollments (token_hash, host_id, user_id, name, scope, role, expires_at) VALUES ('enrollment-hash-1', 'host-1', 'user-1', 'Host', 'personal', 'agent', 9)",
     "INSERT INTO host_desired_state (host_id, version, doc_json) VALUES ('host-1', 3, '{\"vms\":[]}')",
     "INSERT INTO host_actual_state (host_id, applied_desired_version, observed_at, report_json) VALUES ('host-1', 3, 1, '{\"vms\":[]}')",
-    "INSERT INTO runtime_operation_gates (key, state) VALUES ('image_cutover', 'wiped')",
+    "INSERT INTO runtime_operation_gates (key, state) VALUES ('image_cutover', 'open')",
     "INSERT INTO image_registry_admission (key, protocol_version) VALUES ('registry', 1)",
     "INSERT INTO image_registry_gc_runs (id, owner, sweep_token, started_at, heartbeat_at) VALUES ('gc-1', 'oci-registry-sweep', 'sweep-1', 1, 2)",
     `INSERT INTO registry_manifests (digest, media_type, artifact_type, size) VALUES ('${digest("a")}', 'application/vnd.oci.image.manifest.v1+json', 'application/vnd.intar.machine.v1', 10)`,
     `INSERT INTO registry_manifest_blobs (manifest_digest, blob_digest) VALUES ('${digest("a")}', '${digest("b")}')`,
-    "INSERT INTO scenario_sources (scope_key, github_installation_id, github_repository_id, github_repository, default_branch, promotion, promotion_after) VALUES ('public', 1, 2, 'owner/scenarios', 'main', 'automatic', NULL)",
-    "INSERT INTO scenario_source_commits (id, scope_key, purpose, sha, rev, via, state) VALUES ('commit-1', 'public', 'deploy', 'abc', 'rev-1', 'push', 'live')",
+    "INSERT INTO scenario_sources (scope_key, github_installation_id, github_repository_id, github_repository, default_branch) VALUES ('public', 1, 2, 'owner/scenarios', 'main')",
+    "INSERT INTO scenario_source_commits (id, scope_key, purpose, sha, rev, via, state, compile_host_id) VALUES ('commit-1', 'public', 'deploy', 'abc', 'rev-1', 'push', 'live', 'host-1')",
     "INSERT INTO course_catalogs (scope_key, catalog_json, source_revision) VALUES ('public', '{\"version\":2,\"courses\":[]}', 'rev-1')",
     "INSERT INTO bundles (rev, scope_key, compiler_version, r2_key) VALUES ('rev-1', 'public', '1.0.0', 'bundles/rev-1.json.gz')",
-    "INSERT INTO scenarios (id, namespace, slug, scope_key, enabled, play) VALUES ('intar/nginx', 'intar', 'nginx', 'public', 1, 0)",
-    "INSERT INTO scenarios (id, namespace, slug, scope_key, enabled, play) VALUES ('intar/played', 'intar', 'played', 'public', 0, 1)",
+    "INSERT INTO scenarios (id, namespace, slug, scope_key, enabled) VALUES ('intar/nginx', 'intar', 'nginx', 'public', 1)",
+    "INSERT INTO scenarios (id, namespace, slug, scope_key, enabled) VALUES ('intar/played', 'intar', 'played', 'public', 0)",
     "INSERT INTO scenario_revisions (scenario_id, rev, guest_contract, doc_json, state) VALUES ('intar/nginx', 'rev-1', 3, '{}', 'verified')",
     "INSERT INTO scenario_revisions (scenario_id, rev, guest_contract, doc_json, state) VALUES ('intar/played', 'rev-1', 3, '{}', 'verified')",
-    "INSERT INTO scenario_revision_holds (scenario_id, behaviour_digest, held_at) VALUES ('intar/nginx', '" + digest("d") + "', 1)",
-    "INSERT INTO machine_builds (build_key, image_format, bundle_rev, state) VALUES ('" + digest("c") + "', 'raw', 'rev-1', 'succeeded')",
-    "INSERT INTO image_build_bundles (rev, r2_key, meta_json) VALUES ('legacy-rev', 'legacy/bundle.tar', '{}')",
-    "INSERT INTO image_builds (id, scenario_id, arch, rev, content_hash) VALUES ('legacy-build', 'legacy-scenario', 'x86_64', 'legacy-rev', 'hash')",
-    "INSERT INTO vm_scenarios (scenario_id, title, description, difficulty, estimated_minutes, tags_json, briefing_markdown, solution_markdown, hints_json) VALUES ('legacy-scenario', 'Legacy', 'Retired', 'easy', 10, '[]', '', '', '[]')",
+    "INSERT INTO machine_builds (build_key, image_format, bundle_rev, state, host_id) VALUES ('" + digest("c") + "', 'raw', 'rev-1', 'succeeded', 'host-1')",
+    "INSERT INTO personal_image_preparations (user_id, host_id, credential_generation, request_key, access_json, images_json, expires_at) VALUES ('user-1', 'host-1', 1, 'request-1', '{}', '[]', 9)",
+    "INSERT INTO host_cpu_reservations (run_id, host_id, cpu_millis, state) VALUES ('run-1', 'host-1', 1000, 'committed')",
+    "INSERT INTO runtime_executions (id, user_id, host_id, domain_kind, domain_id, generation, state, ended_at) VALUES ('run-1', 'user-1', 'host-1', 'scenario', 'run-1', 1, 'archived', 3)",
+    `INSERT INTO runtime_vms (id, execution_id, vm_id, ordinal, runtime_vm_name, image_digest, spec_digest, kino_digest, cpu_millis, memory_mib, disk_mib) VALUES ('runtime-vm-1', 'run-1', 'vm-1', 0, 'server', '${digest("a")}', '${digest("b")}', '${digest("d")}', 1000, 1024, 4096)`,
+    `INSERT INTO runtime_artifacts (id, execution_id, runtime_vm_id, ordinal, kind, filename, content_type, size_bytes, sha256, r2_key, upload_status, uploaded_at) VALUES ('runtime-artifact-1', 'run-1', 'runtime-vm-1', 1, 'ssh_recording_segment', 'session-01.cast', 'application/x-asciicast', 1, '${"e".repeat(64)}', 'runs/run-1/session-01.cast', 'uploaded', 2)`,
+    "INSERT INTO runtime_artifact_uploads (artifact_id, next_expected_part) VALUES ('runtime-artifact-1', 2)",
+    "INSERT INTO runtime_terminal_sessions (id, execution_id, runtime_vm_id, ordinal, started_at, ended_at, recording_artifact_id) VALUES ('terminal-1', 'run-1', 'runtime-vm-1', 0, 1, 2, 'runtime-artifact-1')",
+    "INSERT INTO runtime_vm_access_keys (runtime_vm_id, execution_id, public_key_openssh, private_key_ciphertext_b64, private_key_iv_b64) VALUES ('runtime-vm-1', 'run-1', 'ssh-ed25519 AAAA', 'a2V5', 'aXY=')",
+    "INSERT INTO runtime_vm_actual_state (runtime_vm_id, execution_id, host_id, phase, report_json, observed_at) VALUES ('runtime-vm-1', 'run-1', 'host-1', 'absent', '{}', 2)",
+    "INSERT INTO host_resource_reservations (execution_id, host_id, cpu_millis, memory_mib, worst_case_disk_mib, state, released_at) VALUES ('run-1', 'host-1', 1000, 1024, 4096, 'released', 3)",
+    "INSERT INTO scenario_runs (run_id, user_id, runtime_execution_id, host_id, scenario_id, scenario_rev, scenario_name, title, tagline, briefing_markdown, objectives_json, difficulty, estimated_minutes, tags_json, hints_json, solution_markdown, vm_count, state, state_rank, state_json, completed_at) VALUES ('run-1', 'user-1', 'run-1', 'host-1', 'intar/nginx', 'rev-1', 'nginx', 'Title', 'Tagline', 'Briefing', '[]', 'easy', 5, '[]', '[]', 'Solution', 1, 'completed', 9, '{}', 3)",
+    "INSERT INTO course_unit_completions (user_id, scope_key, course_id, lecture_id, source_run_id, completed_at) VALUES ('user-1', 'public', 'course-1', 'lecture-1', 'run-1', 3)",
+    "INSERT INTO scenario_run_ssh_keys (id, run_id, vm_id, runtime_vm_name, public_key_openssh, private_key_ciphertext_b64, private_key_iv_b64) VALUES ('run-key-1', 'run-1', 'vm-1', 'server', 'ssh-ed25519 AAAA', 'a2V5', 'aXY=')",
+    `INSERT INTO scenario_run_artifacts (id, run_id, vm_id, ordinal, kind, filename, content_type, size_bytes, sha256, r2_key, upload_status, uploaded_at) VALUES ('run-artifact-1', 'run-1', 'vm-1', 1, 'ssh_recording_segment', 'session-01.cast', 'application/x-asciicast', 1, '${"e".repeat(64)}', 'runs/run-1/session-01.cast', 'uploaded', 2)`,
+    "INSERT INTO scenario_run_artifact_uploads (artifact_id, uploaded_parts_json, next_expected_part) VALUES ('run-artifact-1', '[]', 2)",
+    "INSERT INTO scenario_run_session_transcripts (id, run_id, vm_id, session_index, transcript) VALUES ('transcript-1', 'run-1', 'vm-1', 0, 'uptime')",
   ];
   return statements.flatMap((sql) => {
     if (!baseline) return [{ sql }];

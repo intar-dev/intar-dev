@@ -438,7 +438,7 @@ export async function settleScenarioRevisions(
     } as ScenarioRevisionV1;
     const ready = canonicalJson(withImages);
     // The verified revisions it is compared with may be from before the
-    // digest existed; they get theirs first, whatever the backfill has done.
+    // digest existed; they get theirs first.
     const { results: undigested } = await env.DB.prepare(
       `SELECT scenario_id, rev, doc_json FROM scenario_revisions
         WHERE scenario_id = ?1 AND state = 'verified' AND behaviour_digest IS NULL`,
@@ -468,26 +468,6 @@ export async function settleScenarioRevisions(
     await wakePlatformAgents();
   }
   for (const scopeKey of settled) await pokeSource(env.DB, { scopeKey }).run();
-}
-
-/** Revisions one pass gives their behaviour digest. */
-const BEHAVIOUR_BACKFILL_PER_PASS = 200;
-
-/**
- * Gives the ready and verified revisions of a scope that have no behaviour
- * digest theirs: the rows from before the digest existed. It needs only the
- * stored document. True while more are left.
- */
-export async function backfillBehaviourDigests(env: Pick<Env, "DB">, scopeKey: string): Promise<boolean> {
-  const { results } = await env.DB.prepare(
-    `SELECT revision.scenario_id, revision.rev, revision.doc_json FROM scenario_revisions revision
-       JOIN scenarios scenario ON scenario.id = revision.scenario_id
-      WHERE scenario.scope_key = ?1 AND revision.behaviour_digest IS NULL
-        AND revision.state IN ('ready', 'verified')
-      LIMIT ?2`,
-  ).bind(scopeKey, BEHAVIOUR_BACKFILL_PER_PASS + 1).all<UndigestedRevision>();
-  for (const revision of results.slice(0, BEHAVIOUR_BACKFILL_PER_PASS)) await writeBehaviourDigest(env.DB, revision);
-  return results.length > BEHAVIOUR_BACKFILL_PER_PASS;
 }
 
 interface UndigestedRevision {

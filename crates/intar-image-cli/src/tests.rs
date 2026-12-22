@@ -960,6 +960,7 @@ mod setup {
         });
         let sources = Sources {
             host,
+            mirror: serve(HashMap::new()),
             buildkit_sha256: sha256(&buildkit),
             umoci_sha256: sha256(&umoci),
             github: serve(HashMap::from([
@@ -1073,22 +1074,30 @@ mod setup {
                 cache.join("oci/buildkitd.toml").display()
             )
         );
-        assert!(
-            String::from_utf8(read(&cache.join("oci/buildkitd.toml")))
-                .expect("text")
-                .contains("maxUsedSpace = 6442450944")
-        );
+        let daemon = String::from_utf8(read(&cache.join("oci/buildkitd.toml"))).expect("text");
+        assert!(daemon.contains("maxUsedSpace = 6442450944"));
+        assert!(daemon.contains("[registry.\"docker.io\"]\n  mirrors = [\"mirror.gcr.io\"]"));
     }
 
     #[test]
     fn setup_on_arm64_brings_arm64_tools_and_builds_arm64_natively() {
-        let fixture = fixture_for(BuildArch::Arm64);
+        let mut fixture = fixture_for(BuildArch::Arm64);
+        let (_, digest) = BUILDKIT_IMAGE.split_once('@').expect("pinned index");
+        fixture.sources.mirror = serve(HashMap::from([(
+            format!("/v2/moby/buildkit/manifests/{digest}"),
+            Vec::new(),
+        )]));
         let temp = tempfile::tempdir().expect("tempdir");
         let installed = install(
             &args(temp.path(), &fixture.descriptor, None),
             &fixture.sources,
         )
         .expect("installed");
+        assert!(
+            installed
+                .buildkit_run
+                .starts_with(&format!("mirror.gcr.io/{BUILDKIT_IMAGE} --addr "))
+        );
         let dir = temp.path().join("intar");
         assert_eq!(
             std::fs::read(dir.join("bin/buildctl")).expect("buildctl"),

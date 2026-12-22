@@ -209,13 +209,6 @@ async function verifyRegistryAuth(
   return { ok: false, response: jsonResponse({ error: "unauthorized" }, 401) };
 }
 
-export async function requireRegistryAuth(
-  request: Request,
-  env: Cloudflare.Env,
-): Promise<RegistryAuthResult> {
-  return readRegistryAuth(request, env);
-}
-
 export function readRegistrySessionId(request: Request): string | null {
   return request.headers.get(REGISTRY_SESSION_HEADER)?.trim() || null;
 }
@@ -341,15 +334,11 @@ export function operationNeedsSession(
 export async function admitRegistryOperation(
   request: Request,
   env: Cloudflare.Env,
-  input: {
-    operation: ImageRegistryOperationKind;
-    requireSession?: boolean;
-  },
+  input: { operation: ImageRegistryOperationKind },
 ): Promise<{ ok: true; lease: RegistryOperationLease } | { ok: false; response: Response }> {
   const auth = await readRegistryAuth(request, env);
   if (!auth.ok) return { ok: false, response: auth.response };
 
-  const state = await readRegistryAdmissionState(env);
   const sessionId = readRegistrySessionId(request);
   if (sessionId && !SESSION_ID_RE.test(sessionId)) {
     return {
@@ -357,11 +346,13 @@ export async function admitRegistryOperation(
       response: jsonResponse({ error: "invalid registry session id" }, 400),
     };
   }
-  const requireSession =
-    input.requireSession ??
-    (state.enforcement === "enforce" && operationNeedsSession(input.operation));
-  if (!sessionId && requireSession) {
-    return { ok: false, response: registrySessionRequiredResponse() };
+  if (!sessionId && operationNeedsSession(input.operation)) {
+    const enforcement = await env.DB.prepare(
+      "SELECT enforcement FROM image_registry_admission WHERE key = ?1",
+    ).bind(REGISTRY_ADMISSION_KEY).first<ImageRegistryEnforcementMode>("enforcement");
+    if (enforcement === "enforce") {
+      return { ok: false, response: registrySessionRequiredResponse() };
+    }
   }
 
   const now = Date.now();
@@ -533,36 +524,48 @@ async function readInternalWriterRefusal(
   return "registry_gate_closed";
 }
 
+const RELEASE_TRIES = 3;
+const RELEASE_RETRY_MS = 200;
+
 async function releaseRegistryOperation(
   env: RegistryAdmissionEnv,
   input: { operationId: string; outcome: ImageRegistryWriterOutcome },
 ): Promise<void> {
   const now = Date.now();
-  try {
-    if (input.outcome === "unknown") {
-      // An inconclusive end is a hold: the write may have landed partially, so
-      // the row stays and blocks destruction until an operator resolves it.
-      await env.DB.prepare(
+  // An inconclusive end is a hold: the write may have landed partially, so
+  // the row stays and blocks destruction until an operator resolves it.
+  // A settled operation is deleted, not archived: the row exists only while
+  // the write it guards can still be in flight. Keeping every settled row
+  // would trade R2 growth for unbounded D1 growth on the chunk-upload path.
+  const release = input.outcome === "unknown"
+    ? env.DB.prepare(
         `UPDATE image_registry_operation_writers
             SET outcome = 'unknown', released_at = ?1, heartbeat_at = ?1
           WHERE id = ?2 AND released_at IS NULL`,
-      )
-        .bind(now, input.operationId)
-        .run();
+      ).bind(now, input.operationId)
+    : env.DB.prepare(
+        "DELETE FROM image_registry_operation_writers WHERE id = ?1",
+      ).bind(input.operationId);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await release.run();
+      return;
+    } catch (error) {
+      if (attempt < RELEASE_TRIES) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * RELEASE_RETRY_MS));
+        continue;
+      }
+      // A release that cannot be written leaves the row unresolved, which blocks
+      // the destructive sweep until an operator reaps it. Losing the release must
+      // not turn a successful upload into a failed response.
+      console.error(JSON.stringify({
+        event: "registry_operation_release_failed",
+        operation_id: input.operationId,
+        outcome: input.outcome,
+        error: String(error),
+      }));
       return;
     }
-    // A settled operation is deleted, not archived: the row exists only while
-    // the write it guards can still be in flight. Keeping every settled row
-    // would trade R2 growth for unbounded D1 growth on the chunk-upload path.
-    await env.DB.prepare(
-      "DELETE FROM image_registry_operation_writers WHERE id = ?1",
-    )
-      .bind(input.operationId)
-      .run();
-  } catch {
-    // A release that cannot be written leaves the row unresolved, which blocks
-    // the destructive sweep until an operator reaps it. Losing the release must
-    // not turn a successful upload into a failed response.
   }
 }
 
@@ -638,21 +641,18 @@ async function registryAdmissionRejection(
       409,
     );
   }
-  if (sessionId) {
-    const failure = await describeRegistrySessionFailure(env, sessionId, owner);
-    if (failure) return failure;
-  }
+  if (sessionId) return describeRegistrySessionFailure(env, sessionId, owner);
   return jsonResponse(
     { error: "registry admission denied", code: "registry_admission_denied" },
     409,
   );
 }
 
-export async function describeRegistrySessionFailure(
+async function describeRegistrySessionFailure(
   env: RegistryAdmissionEnv,
   sessionId: string,
-  owner?: RegistryAdmissionOwner,
-): Promise<Response | null> {
+  owner: RegistryAdmissionOwner,
+): Promise<Response> {
   const session = await env.DB.prepare(
     `SELECT id, owner_kind, owner_id, state, expires_at
        FROM image_registry_upload_sessions WHERE id = ?1`,
@@ -674,8 +674,8 @@ export async function describeRegistrySessionFailure(
   // A header value is not a session. The session must belong to the credential
   // that sends it, otherwise one uploader could borrow another's protection.
   if (
-    owner &&
-    (session.owner_kind !== owner.kind || session.owner_id !== owner.id)
+    session.owner_kind !== owner.kind ||
+    session.owner_id !== owner.id
   ) {
     return jsonResponse(
       {
@@ -796,63 +796,9 @@ export async function heartbeatRegistryUploadSession(
     };
   }
 
-  const session = await env.DB.prepare(
-    `SELECT owner_kind, owner_id, state, expires_at
-       FROM image_registry_upload_sessions WHERE id = ?1`,
-  )
-    .bind(input.sessionId)
-    .first<{
-      owner_kind: ImageRegistrySessionOwnerKind;
-      owner_id: string;
-      state: ImageRegistrySessionState;
-      expires_at: number;
-    }>();
-  if (!session) {
-    return {
-      ok: false,
-      response: jsonResponse(
-        { error: "unknown registry upload session", code: "registry_session_unknown" },
-        404,
-      ),
-    };
-  }
-  if (
-    session.owner_kind !== input.owner.kind ||
-    session.owner_id !== input.owner.id
-  ) {
-    return {
-      ok: false,
-      response: jsonResponse(
-        {
-          error: "registry upload session belongs to another owner",
-          code: "registry_session_owner_mismatch",
-        },
-        403,
-      ),
-    };
-  }
-  if (session.state !== "open") {
-    return {
-      ok: false,
-      response: jsonResponse(
-        {
-          error: "registry upload session is closed",
-          code: "registry_session_closed",
-          state: session.state,
-        },
-        409,
-      ),
-    };
-  }
   return {
     ok: false,
-    response: jsonResponse(
-      {
-        error: "registry upload session lease expired",
-        code: "registry_session_superseded",
-      },
-      409,
-    ),
+    response: await describeRegistrySessionFailure(env, input.sessionId, input.owner),
   };
 }
 

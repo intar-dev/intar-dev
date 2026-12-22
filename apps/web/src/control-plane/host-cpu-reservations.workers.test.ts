@@ -5,10 +5,8 @@ import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  HOST_CPU_RESERVATION_TTL_MS,
   cpuReservationForVms,
   hostCpuReservationCapacityFromSnapshot,
-  loadHostCpuReservationCapacity,
   reconcileHostCpuReservations,
   strictCpuCapacity,
 } from "@/control-plane/host-cpu-reservations";
@@ -76,43 +74,6 @@ describe("host CPU reservations", () => {
     expect(triggers.results).toEqual([]);
   });
 
-  it("commits a pending reservation only after its exact desired VMs survive the caller", async () => {
-    const hostId = "host-crash-recovery";
-    const runId = "run-survived";
-    const now = Date.now();
-    const db = drizzle(env.DB);
-    await seedStrictCpuHost(hostId, 2_000, now);
-    await seedCpuReservation(db, {
-        hostId,
-        runId,
-        cpuMillis: 125,
-        nowUnixMs: now,
-        });
-    await expect(
-      db
-        .select({ state: hostCpuReservations.state })
-        .from(hostCpuReservations)
-        .where(eq(hostCpuReservations.runId, runId)),
-    ).resolves.toMatchObject([{ state: "pending" }]);
-    const vmName = `${runId}-vm`;
-    await seedRun(
-      hostId,
-      runId,
-      now,
-      projectedQuotaState("generation-survived", null, vmName),
-    );
-    await seedRunningDesiredState(hostId, runId, vmName, now, 125);
-
-    await expect(
-      reconcileHostCpuReservations(db, hostId, now + 1),
-    ).resolves.toMatchObject({ committedRunIds: [runId] });
-    const [reservation] = await db
-      .select()
-      .from(hostCpuReservations)
-      .where(eq(hostCpuReservations.runId, runId));
-    expect(reservation).toMatchObject({ state: "committed", expiresAt: null });
-  });
-
   it("keeps the same CPU reservation before and after quota attestation", async () => {
     const hostId = "host-seal-capacity";
     const runId = "run-seal-capacity";
@@ -132,13 +93,9 @@ describe("host CPU reservations", () => {
       projectedQuotaState("generation-a"),
     );
     await seedGenericRuntimeReservation(hostId, runId, now, 1_000);
-    await db
-      .update(hostCpuReservations)
-      .set({ state: "committed", expiresAt: null, updatedAt: now })
-      .where(eq(hostCpuReservations.runId, runId));
     await seedRunningDesiredState(hostId, runId, "run-seal-capacity-vm", now);
 
-    await expect(loadHostCpuReservationCapacity(db, hostId)).resolves.toMatchObject({
+    await expect(loadCapacity(db, hostId)).resolves.toMatchObject({
       // The declared 1000m limit leaves 2000m available even before readiness.
       availableCpuMillis: 2_000,
       effectiveCommittedCpuMillis: 1_000,
@@ -193,7 +150,7 @@ describe("host CPU reservations", () => {
         .where(eq(hostResourceReservations.executionId, runId)),
     ).resolves.toEqual([{ cpuMillis: 1_000, state: "committed" }]);
 
-    await expect(loadHostCpuReservationCapacity(db, hostId)).resolves.toMatchObject({
+    await expect(loadCapacity(db, hostId)).resolves.toMatchObject({
       availableCpuMillis: 2_000,
       effectiveCommittedCpuMillis: 1_000,
     });
@@ -218,10 +175,6 @@ describe("host CPU reservations", () => {
       projectedQuotaState("generation-a", now + 10, `${runId}-vm`),
     );
     await seedRunningDesiredState(hostId, runId, `${runId}-vm`, now);
-    await db
-      .update(hostCpuReservations)
-      .set({ state: "committed", expiresAt: null, updatedAt: now })
-      .where(eq(hostCpuReservations.runId, runId));
     await db
       .update(hostActualState)
       .set({
@@ -279,10 +232,6 @@ describe("host CPU reservations", () => {
       nowUnixMs: now,
       });
     await db
-      .update(hostCpuReservations)
-      .set({ state: "committed", expiresAt: null, updatedAt: now })
-      .where(eq(hostCpuReservations.runId, runId));
-    await db
       .update(hostActualState)
       .set({
         reportJson: strictReport(hostId, 2_000, 0, 250, [
@@ -292,7 +241,7 @@ describe("host CPU reservations", () => {
       })
       .where(eq(hostActualState.hostId, hostId));
 
-    await expect(loadHostCpuReservationCapacity(db, hostId)).resolves.toMatchObject({
+    await expect(loadCapacity(db, hostId)).resolves.toMatchObject({
       // The committed control-plane quota (2_000 boot) plus the locally
       // reported VMs that no reservation covers (125 of the 250 reported
       // millicores) is charged, so no unreserved local quota hides behind the
@@ -300,68 +249,6 @@ describe("host CPU reservations", () => {
       availableCpuMillis: 1_000,
       effectiveCommittedCpuMillis: 1_000,
     });
-  });
-
-  it("expires an orphaned pending reservation after sixty seconds", async () => {
-    const hostId = "host-expire";
-    const runId = "run-orphan";
-    const now = Date.now();
-    const db = drizzle(env.DB);
-    await seedStrictCpuHost(hostId, 2_000, now);
-    await seedCpuReservation(db, {
-      hostId,
-      runId,
-      cpuMillis: 500,
-      nowUnixMs: now,
-      });
-
-    await expect(
-      reconcileHostCpuReservations(
-        db,
-        hostId,
-        now + HOST_CPU_RESERVATION_TTL_MS,
-      ),
-    ).resolves.toMatchObject({ expiredRunIds: [runId] });
-    await expect(
-      db
-        .select()
-        .from(hostCpuReservations)
-        .where(eq(hostCpuReservations.runId, runId)),
-    ).resolves.toHaveLength(0);
-  });
-
-  it("does not release the active slot when pending admission expires after teardown intent", async () => {
-    const hostId = "host-expire-during-destroy";
-    const runId = "run-expire-during-destroy";
-    const now = Date.now();
-    const db = drizzle(env.DB);
-    await seedStrictCpuHost(hostId, 2_000, now);
-    await seedCpuReservation(db, {
-      hostId,
-      runId,
-      cpuMillis: 500,
-      nowUnixMs: now,
-      });
-    await seedRun(hostId, runId, now);
-    await db
-      .update(scenarioRuns)
-      .set({ deleteRequestedAt: now + 1, updatedAt: now + 1 })
-      .where(eq(scenarioRuns.runId, runId));
-
-    await reconcileHostCpuReservations(
-      db,
-      hostId,
-      now + HOST_CPU_RESERVATION_TTL_MS,
-    );
-
-    const [run] = await db
-      .select({
-        activeKey: scenarioRuns.activeKey,
-        state: scenarioRuns.state,
-      })
-      .from(scenarioRuns)
-      .where(eq(scenarioRuns.runId, runId));
-    expect(run).toMatchObject({ activeKey: "user-1", state: "failed" });
   });
 
   it("releases committed CPU only after desired state is absent and applied actual state is gone", async () => {
@@ -376,10 +263,6 @@ describe("host CPU reservations", () => {
       cpuMillis: 500,
       nowUnixMs: now,
       });
-    await db
-      .update(hostCpuReservations)
-      .set({ state: "committed", expiresAt: null, updatedAt: now })
-      .where(eq(hostCpuReservations.runId, runId));
 
     const desired = emptyDesiredState({ ownerUserId: "user-1", scope: "platform", hostId, nowUnixMs: now });
     const desiredAtVersionOne = { ...desired, version: 1 };
@@ -425,37 +308,27 @@ describe("host CPU reservations", () => {
   });
 });
 
-/**
- * Seeds one pending boot reservation the way admission does it. The HTTP
- * reservation service is gone, so these tests write the durable row the
- * admission batch writes and keep their assertions on the reconcile logic.
- */
+async function loadCapacity(db: ReturnType<typeof drizzle>, hostId: string) {
+  const [actual] = await db.select().from(hostActualState).where(eq(hostActualState.hostId, hostId));
+  const reservations = await db.select().from(hostCpuReservations).where(eq(hostCpuReservations.hostId, hostId));
+  return hostCpuReservationCapacityFromSnapshot(actual?.reportJson, reservations);
+}
+
+/** Seeds the durable row the admission batch writes. */
 async function seedCpuReservation(
   db: ReturnType<typeof drizzle>,
-  input: {
-    hostId: string;
-    runId: string;
-    cpuMillis: number;
-    nowUnixMs: number;
-    state?: "pending" | "committed";
-    expiresAt?: number | null;
-  },
+  input: { hostId: string; runId: string; cpuMillis: number; nowUnixMs: number },
 ): Promise<void> {
   await db.insert(hostCpuReservations).values({
     runId: input.runId,
     hostId: input.hostId,
     cpuMillis: input.cpuMillis,
-    state: input.state ?? "pending",
-    expiresAt:
-      input.expiresAt === undefined
-        ? (input.state ?? "pending") === "committed"
-          ? null
-          : input.nowUnixMs + HOST_CPU_RESERVATION_TTL_MS
-        : input.expiresAt,
+    state: "committed",
     createdAt: input.nowUnixMs,
     updatedAt: input.nowUnixMs,
   });
 }
+
 async function seedStrictCpuHost(
   hostId: string,
   schedulableCpuMillis: number,
@@ -694,8 +567,8 @@ async function seedGenericRuntimeReservation(
       `INSERT INTO host_resource_reservations (
          execution_id, host_id, cpu_millis, memory_mib, worst_case_disk_mib,
          state, expires_at, released_at, created_at, updated_at
-       ) VALUES (?, ?, ?, 512, 4096, 'committed', NULL, NULL, ?, ?)`,
-    ).bind(runId, hostId, cpuMillis, now, now),
+       ) VALUES (?, ?, ?, 512, 4096, 'pending', ?, NULL, ?, ?)`,
+    ).bind(runId, hostId, cpuMillis, now + 300_000, now, now),
   ]);
 }
 

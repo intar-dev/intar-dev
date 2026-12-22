@@ -18,6 +18,8 @@ export const DEFAULT_CLEANUP_MODE: CleanupMode = "report-only";
 /** Marks the hold row as the collector's own deployment hold. */
 export const CLEANUP_PAUSE_REASON = "registry_cleanup_hold";
 const CLEANUP_IDLE_POLL_MS = 250;
+/** Far past the day a scope's limits count its sessions over. */
+const PIPELINE_SESSION_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Everything the collector reads, plus the parent entrypoint binding. */
 export interface CleanupEnv extends OciSweepEnv {
@@ -251,6 +253,7 @@ export async function runCleanup(
       kinoPinsJson: maintenance.kinoPinsJson,
       ...(request.ociStartAfter === undefined ? {} : { startAfter: request.ociStartAfter }),
     });
+    if (report.mode === "delete") await prunePipelineSessions(env, startedAtMs);
     // The canonical mapping decides completion. A pass that is not `ok` never
     // claims success, whatever the sweep reported alongside it.
     const status = completionStatus(report);
@@ -285,6 +288,17 @@ export async function runCleanup(
       status: "core-failed",
       error: describeError(error),
     });
+  }
+}
+
+/** Drops the pipeline sessions that ended long ago. A failure waits for the next pass. */
+async function prunePipelineSessions(env: CleanupEnv, nowMs: number): Promise<void> {
+  try {
+    await env.DB.prepare("DELETE FROM pipeline_upload_sessions WHERE expires_at < ?1")
+      .bind(nowMs - PIPELINE_SESSION_RETAIN_MS)
+      .run();
+  } catch (error) {
+    log("registry_cleanup_session_prune_failed", { error: describeError(error) });
   }
 }
 

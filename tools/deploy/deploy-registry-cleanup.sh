@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "$#" -ne 5 ]; then
-  echo "usage: tools/deploy/deploy-registry-cleanup.sh <wrangler-config> <database-id> <bucket-name> <mode> <evidence.json>" >&2
+  echo "usage: tools/deploy/deploy-registry-cleanup.sh <worker.config.json> <database-id> <bucket-name> <mode> <evidence.json>" >&2
   exit 64
 fi
 
@@ -23,8 +23,6 @@ readonly before_deployment="${runtime_root}/before-deployment.json"
 readonly before_version="${runtime_root}/before-version.json"
 readonly parent_deployment="${runtime_root}/parent-deployment.json"
 readonly parent_version="${runtime_root}/parent-version.json"
-readonly deploy_output="${runtime_root}/wrangler-deploy.ndjson"
-readonly deploy_result="${runtime_root}/wrangler-deploy.json"
 readonly after_deployment="${runtime_root}/after-deployment.json"
 readonly after_version="${runtime_root}/after-version.json"
 readonly schedules="${runtime_root}/schedules.json"
@@ -64,27 +62,23 @@ jq -e \
   --arg registry_binding "${registry_binding}" \
   --arg mode "${mode}" \
   --arg cron "${cron_schedule}" '
-    . as $config |
-    ([$config.d1_databases[]? | select(.binding == "DB")]) as $databases |
-    ([$config.r2_buckets[]? | select(.binding == $registry_binding)]) as $buckets |
-    ([$config.services[]? | select(.binding == "CONTROL_PLANE")]) as $services |
-    ($config.name == $worker_name) and
-    (($config.workers_dev // false) == false) and
-    (($config.preview_urls // false) == false) and
-    ((($config.routes // []) | length) == 0) and
-    ($config.assets == null) and
-    (((($config.migrations // []) | length) == 0)) and
-    (((($config.durable_objects.bindings // []) | length) == 0)) and
-    ($config.triggers.crons == [$cron]) and
-    ($config.vars.REGISTRY_CLEANUP_MODE == $mode) and
-    (($databases | length) == 1) and
-    ($databases[0].database_id == $database_id) and
-    (($buckets | length) == 1) and
-    ($buckets[0].bucket_name == $bucket_name) and
-    ($buckets[0].jurisdiction == "eu") and
-    (($services | length) == 1) and
-    ($services[0].service == $parent_worker_name) and
-    ($services[0].entrypoint == $parent_entrypoint)
+    (.name == $worker_name) and
+    (.workersDev == false) and
+    (.previewUrls == false) and
+    (((.domains // []) | length) == 0) and
+    (.assets == null) and
+    (((.exports // {}) | length) == 0) and
+    ([.env[] | select(.type == "durable-object" or .type == "assets")] == []) and
+    (.triggers == [{type: "scheduled", schedule: $cron}]) and
+    (.env.REGISTRY_CLEANUP_MODE.value == $mode) and
+    (.env.DB.type == "d1") and
+    (.env.DB.id == $database_id) and
+    (.env[$registry_binding].type == "r2") and
+    (.env[$registry_binding].name == $bucket_name) and
+    (.env[$registry_binding].jurisdiction == "eu") and
+    (.env.CONTROL_PLANE.type == "worker") and
+    (.env.CONTROL_PLANE.worker == $parent_worker_name) and
+    (.env.CONTROL_PLANE.exportName == $parent_entrypoint)
   ' "${config}" >/dev/null
 
 # The collector reads the live maintenance flag from the parent version that
@@ -227,56 +221,35 @@ fi
 # a first deployment.
 touch "${before_deployment}" "${before_version}"
 
-test ! -e "${deploy_output}"
-WRANGLER_OUTPUT_FILE_PATH="${deploy_output}" \
-  bunx wrangler deploy \
-    --name "${worker_name}" \
-    --config "${config}" \
-    --tag "${deploy_tag}" \
-    --message "Automatic image registry cleanup deployment for ${GITHUB_SHA}" \
-    --experimental-provision=false \
-    --autoconfig=false
-bun "${repository_root}/tools/deploy/wrangler-output.ts" \
-  "${deploy_output}" "${worker_name}" > "${deploy_result}"
-deployed_version_id="$(jq -er '.versionId' "${deploy_result}")"
-[[ "${deployed_version_id}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+# <root>/.cloudflare/output/v1/workers/<name>/worker.config.json, the layout
+# `cf` reads from the directory it runs in. --force: the repository
+# configuration is authoritative, also over a dashboard edit.
+output_root="$(cd "$(dirname "${config}")" && pwd)"
+[[ "${output_root}" == */.cloudflare/output/v1/workers/"${worker_name}" ]]
+output_root="${output_root%/.cloudflare/output/v1/workers/*}"
+(cd "${output_root}" && bunx --no-install cf deploy --prebuilt --no-provision --force \
+  --worker "${worker_name}" \
+  --tag "${deploy_tag}" \
+  --message "Automatic image registry cleanup deployment for ${GITHUB_SHA}")
 
-# The deploy invocation proves the tested source: the command line carries the
-# tag that names this revision. Wrangler 4.131.1 reports the deploy event with
-# worker_tag null even when --tag was passed, so the annotation on the deployed
-# version, read below, is the record of the tag.
-jq -s -e --arg tag "${deploy_tag}" '
-  [.[] | select((.type == "wrangler-session") and (.version == 1))] as $sessions |
-  (($sessions | length) == 1) and
-  ([$sessions[0].command_line_args |
-    indices("--tag")[] | . + 1 |
-    $sessions[0].command_line_args[.]] == [$tag])
-' "${deploy_output}" >/dev/null
-# The deploy event proves the private surface: this collector owns exactly the
-# cron schedule the built configuration declares, and no route and no
-# workers.dev address was published. An exact target list also rejects a public
-# target, such as an URL, that a length check would count as private.
-jq -s -e --arg cron "${cron_schedule}" '
-  [.[] | select(.type == "deploy")] as $deploys |
-  (($deploys | length) == 1) and
-  (($deploys[0].targets // []) == ["schedule: " + $cron])
-' "${deploy_output}" >/dev/null
-
+# The version this run deployed is the new one that serves and carries its tag,
+# which is checked below.
+deployed_version_id=""
 active_version_proven=false
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
   bunx wrangler deployments status --name "${worker_name}" --json \
     > "${after_deployment}"
-  if jq -e --arg version_id "${deployed_version_id}" '
-    .versions | length == 1 and
-    .[0].version_id == $version_id and
-    .[0].percentage == 100
-  ' "${after_deployment}" >/dev/null; then
+  if deployed_version_id="$(jq -er --arg before "${before_version_id}" '
+    .versions | select(length == 1) | .[0] |
+    select(.percentage == 100 and .version_id != $before) | .version_id
+  ' "${after_deployment}")"; then
     active_version_proven=true
     break
   fi
   if [ "${attempt}" -lt 10 ]; then sleep 2; fi
 done
 test "${active_version_proven}" = true
+[[ "${deployed_version_id}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
 bunx wrangler versions view "${deployed_version_id}" \
   --name "${worker_name}" --json > "${after_version}"
 jq -e \
@@ -360,8 +333,7 @@ jq -n \
   --slurpfile parent_deployment "${parent_deployment}" \
   --slurpfile parent_version "${parent_version}" \
   --slurpfile schedules "${schedules}" \
-  --slurpfile subdomain "${subdomain}" \
-  --rawfile wrangler_deploy_ndjson "${deploy_output}" '
+  --slurpfile subdomain "${subdomain}" '
     {
       schema_version: 1,
       operation: "deploy-registry-cleanup",
@@ -400,8 +372,7 @@ jq -n \
       before_version: (if ($before_version | length) == 0 then null else $before_version[0] end),
       before_deployment: (if ($before_deployment | length) == 0 then null else $before_deployment[0] end),
       schedules: $schedules[0],
-      subdomain: $subdomain[0],
-      wrangler_deploy_ndjson: $wrangler_deploy_ndjson
+      subdomain: $subdomain[0]
     }
   ' > "${evidence}"
 jq -e '
@@ -414,6 +385,5 @@ jq -e '
   .bindings_proven == true and
   .private_access_proven == true and
   .tested_source_proven == true and
-  .parent_capability_proven == true and
-  (.wrangler_deploy_ndjson | contains("\"type\":\"deploy\""))
+  .parent_capability_proven == true
 ' "${evidence}" >/dev/null

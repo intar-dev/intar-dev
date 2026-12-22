@@ -3,7 +3,7 @@ import { settleVerifyRun } from "@/lib/scenario-revisions";
 import { GUEST_USERNAME } from "@/generated/constants";
 import { loadStargateSshTransport } from "@/lib/stargate-relay";
 import { env } from "cloudflare:workers";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { type DrizzleD1Database, drizzle } from "drizzle-orm/d1";
 import { appError } from "@/lib/app-error";
 import { issueAccountFencedRoute } from "@/lib/account-route-issuance";
@@ -55,7 +55,6 @@ import { completeScenarioRunRouteCleanup, requestScenarioRunRouteCleanup } from 
 import {
   loadRunRow,
   updateRunState,
-  fromDbRow,
   toScenarioRunRecord,
 } from "./storage";
 import { stopRunShare } from "@/lib/run-share/service";
@@ -723,24 +722,4 @@ function requireTarget<ValueType>(value: ValueType | null): ValueType {
     );
   }
   return value;
-}
-
-export async function listHostRunsForUser(params: {
-  hostId: string;
-  userId: string;
-}): Promise<ScenarioRunRecord[]> {
-  const db = drizzle(env.DB);
-  const rows = await db
-    .select()
-    .from(scenarioRuns)
-    .where(
-      and(
-        eq(scenarioRuns.hostId, params.hostId),
-        eq(scenarioRuns.userId, params.userId),
-        isNull(scenarioRuns.hiddenAt),
-      ),
-    )
-    .orderBy(desc(scenarioRuns.createdAt));
-  const parsedRows = rows.map((row) => fromDbRow(row));
-  return parsedRows.map((row) => toScenarioRunRecord(row));
 }

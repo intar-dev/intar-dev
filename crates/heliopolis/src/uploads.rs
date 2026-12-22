@@ -21,7 +21,7 @@ pub struct Session {
     pub budget: Option<(String, u64)>,
     pub path: PathBuf,
     pub len: u64,
-    /// Set once the bytes reached S3, so even a dropped request pays for them.
+    /// Set once the bytes reached storage, so even a dropped request pays for them.
     pub written: bool,
     touched: Instant,
 }

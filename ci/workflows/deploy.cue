@@ -95,7 +95,7 @@ import (
 				with: {
 					"artifact-ids": "${{ needs.resolve.outputs.web_artifact }}"
 					"run-id":       "${{ needs.resolve.outputs.web_run }}"
-					path:           "apps/web/dist"
+					path:           "apps/web/.cloudflare/output"
 				}
 			}, {
 				name: "Set up the CI runtime"

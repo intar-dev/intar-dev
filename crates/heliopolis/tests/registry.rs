@@ -1,9 +1,9 @@
-//! Heliopolis against an in-process S3 (`s3s-fs`), end to end over HTTP.
+//! Registry integration tests over HTTP.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use heliopolis::{App, Settings, s3::Store, token::Verifier};
+use heliopolis::{App, Settings, store::Store, token::Verifier};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{Client, StatusCode, header};
 use serde_json::{Value, json};
@@ -22,44 +22,19 @@ struct Registry {
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
 
-/// Heliopolis in front of an S3: an in-process `s3s-fs` on a temporary
-/// directory, or, when `HELIOPOLIS_TEST_S3` is
-/// `<endpoint>,<region>,<access key>,<secret key>`, a new bucket there.
 async fn start(gc_grace: Duration, roots_max_age: Duration, gc_delete: bool) -> Registry {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let s3_root = tempfile::tempdir().expect("S3 directory");
-    let (endpoint, region, access, secret, bucket) = match std::env::var("HELIOPOLIS_TEST_S3") {
-        Ok(external) => {
-            let parts: Vec<&str> = external.split(',').collect();
-            let [endpoint, region, access, secret] = parts[..] else {
-                panic!("HELIOPOLIS_TEST_S3 is <endpoint>,<region>,<access key>,<secret key>");
-            };
-            let bucket = format!("heliopolis-test-{}", uuid::Uuid::new_v4());
-            create_bucket(endpoint, region, access, secret, &bucket).await;
-            (
-                endpoint.to_owned(),
-                region.to_owned(),
-                access.to_owned(),
-                secret.to_owned(),
-                bucket,
-            )
-        }
-        Err(_) => (
-            format!("http://{}", serve_s3fs(s3_root.path()).await),
-            "us-east-1".to_owned(),
-            "access".to_owned(),
-            "secret-key".to_owned(),
-            "intar".to_owned(),
-        ),
-    };
-    let state = tempfile::tempdir().expect("state directory");
-    let store = Store::new(
-        endpoint.parse().expect("endpoint"),
-        bucket,
-        region,
-        rusty_s3::Credentials::new(access, secret),
-    )
-    .expect("store");
+    let root = match std::env::var_os("HELIOPOLIS_TEST_DIR") {
+        Some(dir) => tempfile::tempdir_in(dir),
+        None => tempfile::tempdir(),
+    }
+    .expect("registry directory");
+    std::fs::write(root.path().join(".heliopolis"), b"v1\n").expect("marker");
+    for dir in ["oci/sha256", "repositories"] {
+        std::fs::create_dir_all(root.path().join(dir)).expect("store directory");
+    }
+    let store = Store::new(root.path().to_owned()).await.expect("store");
+    let state = tempfile::tempdir().expect("state");
     let app = App::new(
         store,
         Verifier::new(&[PUBLIC.to_owned()], "https://intar.dev", "heliopolis").expect("verifier"),
@@ -86,60 +61,8 @@ async fn start(gc_grace: Duration, roots_max_age: Duration, gc_delete: bool) -> 
         url,
         app,
         client: Client::new(),
-        _dirs: (s3_root, state),
+        _dirs: (root, state),
     }
-}
-
-async fn serve_s3fs(root: &std::path::Path) -> std::net::SocketAddr {
-    std::fs::create_dir(root.join("intar")).expect("bucket");
-    let mut builder =
-        s3s::service::S3ServiceBuilder::new(s3s_fs::FileSystem::new(root).expect("s3s-fs"));
-    builder.set_auth(s3s::auth::SimpleAuth::from_single("access", "secret-key"));
-    let service = builder.build();
-    let s3 = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("S3 port");
-    let address = s3.local_addr().expect("S3 address");
-    tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = s3.accept().await else {
-                return;
-            };
-            let service = service.clone();
-            tokio::spawn(async move {
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
-                    .await;
-            });
-        }
-    });
-    address
-}
-
-async fn create_bucket(endpoint: &str, region: &str, access: &str, secret: &str, name: &str) {
-    use rusty_s3::S3Action;
-    let bucket = rusty_s3::Bucket::new(
-        endpoint.parse().expect("endpoint"),
-        rusty_s3::UrlStyle::Path,
-        name.to_owned(),
-        region.to_owned(),
-    )
-    .expect("bucket");
-    let credentials = rusty_s3::Credentials::new(access, secret);
-    let url = bucket
-        .create_bucket(&credentials)
-        .sign(Duration::from_secs(60));
-    let response = Client::new()
-        .put(url)
-        .header(header::CONTENT_LENGTH, 0)
-        .send()
-        .await
-        .expect("create bucket");
-    assert!(
-        response.status().is_success(),
-        "create bucket: {}",
-        response.status()
-    );
 }
 
 fn sign(key: &str, claims: Value) -> String {
@@ -573,7 +496,7 @@ async fn manifests_take_only_blobs_of_their_repository() {
 async fn tags_list_pages_and_resolve() {
     let registry = start(DAY, DAY, false).await;
     let push = pusher("library/app");
-    for tag in ["c", "a", "b"] {
+    for tag in ["c", "a", "b", "A", "c."] {
         let (_, response) = registry
             .push_image(&push, "library/app", &[tag.as_bytes()], Some(tag))
             .await;
@@ -585,14 +508,14 @@ async fn tags_list_pages_and_resolve() {
         .json()
         .await
         .expect("tags");
-    assert_eq!(page["tags"], json!(["a", "b"]));
+    assert_eq!(page["tags"], json!(["A", "a"]));
     let rest: Value = registry
         .get(Some(&push), "/v2/library/app/tags/list?n=2&last=b")
         .await
         .json()
         .await
         .expect("tags");
-    assert_eq!(rest["tags"], json!(["c"]));
+    assert_eq!(rest["tags"], json!(["c", "c."]));
 
     let by_tag = registry
         .get(Some(&push), "/v2/library/app/manifests/b")
@@ -1204,4 +1127,61 @@ fn verifies_a_token_the_worker_signs() {
         [heliopolis::token::Grant::Repository]
     ));
     assert!(claims.grants("machines", "pull").is_empty());
+}
+
+#[tokio::test]
+async fn range_reads_are_bounded_by_the_open_file() {
+    let registry = start(DAY, DAY, false).await;
+    let push = pusher("machines");
+    let bytes = b"abcdef";
+    assert_eq!(
+        registry.push_blob(&push, "machines", bytes).await.status(),
+        StatusCode::CREATED
+    );
+    let url = format!("{}/v2/machines/blobs/{}", registry.url, digest(bytes));
+    for (range, expected, content_range) in [
+        ("bytes=-2", "ef", "bytes 4-5/6"),
+        ("bytes=1-", "bcdef", "bytes 1-5/6"),
+        ("bytes=2-99", "cdef", "bytes 2-5/6"),
+    ] {
+        let response = registry
+            .client
+            .get(&url)
+            .bearer_auth(&push)
+            .header(header::RANGE, range)
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], content_range);
+        assert_eq!(response.text().await.expect("body"), expected);
+    }
+    for range in ["bytes=6-", "bytes=-0", "bytes=4-1", "bytes=0-1,4-5"] {
+        let response = registry
+            .client
+            .get(&url)
+            .bearer_auth(&push)
+            .header(header::RANGE, range)
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */6");
+    }
+}
+
+#[tokio::test]
+async fn missing_storage_stops_startup_and_collection() {
+    let registry = start(Duration::ZERO, DAY, true).await;
+    let root = registry._dirs.0.path();
+    let blob = root.join("oci/sha256").join("a".repeat(64));
+    std::fs::write(&blob, b"orphan").expect("write");
+    std::fs::remove_file(root.join(".heliopolis")).expect("remove marker");
+    assert!(Store::new(root.to_owned()).await.is_err());
+    assert!(heliopolis::collect(&registry.app).await.is_err());
+    assert!(blob.exists());
+    std::fs::write(root.join(".heliopolis"), b"v1\n").expect("marker");
+    std::fs::remove_dir(root.join("repositories")).expect("remove directory");
+    assert!(heliopolis::collect(&registry.app).await.is_err());
+    assert!(blob.exists());
 }

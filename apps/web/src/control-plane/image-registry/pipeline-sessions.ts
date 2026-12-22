@@ -16,7 +16,6 @@ import {
   PIPELINE_SESSION_MAX_BYTES,
   PIPELINE_SESSION_TOKEN_PREFIX,
   PIPELINE_SESSION_WINDOW_MS,
-  PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW,
   pipelineScopeLimits,
   pipelineSessionTokenHash,
   readBearer,
@@ -191,6 +190,7 @@ export async function handlePipelineSessionOpen(
       encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
     // The limits are part of the insert, so two opens at once cannot both
     // take the last place.
+    const limits = pipelineScopeLimits(binding.scopeKey);
     const opened = await env.DB.prepare(
       `INSERT INTO pipeline_upload_sessions
          (id, token_hash, scope_key, github_repository_id, github_repository,
@@ -222,8 +222,8 @@ export async function handlePipelineSessionOpen(
         expiresAt,
         PIPELINE_OPEN_SESSIONS_PER_SCOPE,
         now - PIPELINE_SESSION_WINDOW_MS,
-        PIPELINE_SESSIONS_PER_SCOPE_PER_WINDOW,
-        pipelineScopeLimits(binding.scopeKey).windowBytes,
+        limits.windowSessions,
+        limits.windowBytes,
       )
       .first();
     if (!opened) {

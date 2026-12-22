@@ -14,6 +14,7 @@ import {
   readRegistrySessionId,
   reapRegistryAdmission,
   registryAdmissionBlockedReason,
+  registrySessionRequiredResponse,
   setRegistryEnforcement,
   setRegistryPause,
 } from "@/lib/image-registry-admission";
@@ -62,7 +63,7 @@ export async function handleUploadSessionHeartbeat(
   const auth = await readRegistryAuth(request, env);
   if (!auth.ok) return auth.response;
   const sessionId = readRegistrySessionId(request);
-  if (!sessionId) return sessionRequiredResponse();
+  if (!sessionId) return registrySessionRequiredResponse();
 
   const heartbeated = await heartbeatRegistryUploadSession(env, {
     owner: auth.owner,
@@ -84,7 +85,7 @@ export async function handleUploadSessionComplete(
   const auth = await readRegistryAuth(request, env);
   if (!auth.ok) return auth.response;
   const sessionId = readRegistrySessionId(request);
-  if (!sessionId) return sessionRequiredResponse();
+  if (!sessionId) return registrySessionRequiredResponse();
 
   const body = await readOptionalJsonRecord(request);
   if (!body.ok) return body.response;
@@ -283,17 +284,6 @@ function admissionResponse(
       enforcement: state.enforcement,
     },
   };
-}
-
-function sessionRequiredResponse(): Response {
-  return jsonResponse(
-    {
-      error: "registry upload session is required",
-      code: "registry_session_required",
-      session_header: REGISTRY_SESSION_HEADER,
-    },
-    400,
-  );
 }
 
 async function readJsonRecord(

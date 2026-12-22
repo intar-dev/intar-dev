@@ -1,6 +1,5 @@
 /// <reference path="../.astro/types.d.ts" />
-/// <reference path="../worker-configuration.d.ts" />
-/// <reference types="@cloudflare/workers-types" />
+/// <reference path="../.cloudflare/types/index.d.ts" />
 
 import type { Session, User } from "better-auth";
 

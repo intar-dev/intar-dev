@@ -7,7 +7,7 @@ patch.
 
 ## `@better-auth/sso`
 
-The `@better-auth/sso` patch adds two things the pinned release (1.7.28) lacks.
+The `@better-auth/sso` patch adds two things the pinned release (1.7.31) lacks.
 
 1. Token authentication method `none`. The SSO callback maps every method it
    doesn't know to `client_secret_basic`, and Better Auth core then refuses the
@@ -37,7 +37,7 @@ adapters without native transactions, such as Intar's D1 adapter. Since 1.7.6
 `runWithTransaction` drops queued after hooks when the callback fails and
 reports their errors only to a logger; since 1.7.12 it runs them again for an
 adapter configured with `transaction: false`, but still only logs a hook's error
-when the callback failed (1.7.28 rethrows one only after a callback succeeded).
+when the callback failed (1.7.31 rethrows one only after a callback succeeded).
 Without a native transaction nothing rolls back, so the rows those hooks guard
 already exist: the account hook must
 still remove an identity whose provider was deleted mid-sign-up, and a session

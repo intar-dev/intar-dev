@@ -177,7 +177,6 @@ describe("admin fleet snapshot", () => {
     expect(first.hostRecords[0]?.host.id).toBe(
       `fleet-host-${FLEET_HOST_LIMIT}`,
     );
-    expect(first.hostRecords[0]?.host.status?.inventoryVmCount).toBe(3);
     expect(first.archiveTotalCount).toBe(FLEET_ARCHIVE_SUMMARY_LIMIT + 1);
     expect(first.archiveOffset).toBe(0);
     expect(first.archiveNextOffset).toBe(FLEET_ARCHIVE_SUMMARY_LIMIT);
@@ -518,10 +517,6 @@ async function seedOwnerAndHosts(hostCount: number) {
     id: `fleet-host-${index}`,
       userId: "fleet-owner",
       name: `Fleet host ${index}`,
-      inventoryJson:
-        index === hostCount - 1
-          ? JSON.stringify({ vms: ["one", "two", "three"] })
-          : null,
       createdAt: 1_000 + index,
       updatedAt: 1_000 + index,
     });

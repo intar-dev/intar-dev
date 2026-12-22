@@ -1,9 +1,9 @@
-//! Heliopolis, Intar's OCI registry on S3. The design and the token contract
+//! Heliopolis, Intar's OCI registry. The design and the token contract
 //! are in the crate's README.
 
 mod api;
 mod gc;
-pub mod s3;
+pub mod store;
 pub mod token;
 mod uploads;
 
@@ -36,7 +36,7 @@ pub struct Settings {
 }
 
 pub struct App {
-    store: s3::Store,
+    store: store::Store,
     verifier: token::Verifier,
     settings: Settings,
     /// Read by every step that checks a blob and writes a link; written by GC.
@@ -51,7 +51,7 @@ pub struct App {
 
 impl App {
     pub fn new(
-        store: s3::Store,
+        store: store::Store,
         verifier: token::Verifier,
         settings: Settings,
     ) -> Result<Arc<Self>> {
@@ -238,6 +238,9 @@ fn manifest_link(name: &str, hex: &str) -> String {
 }
 
 fn tag_key(name: &str, tag: &str) -> String {
+    let tag = data_encoding::BASE32_NOPAD
+        .encode(tag.as_bytes())
+        .to_ascii_lowercase();
     format!("repositories/{name}/_tags/{tag}")
 }
 

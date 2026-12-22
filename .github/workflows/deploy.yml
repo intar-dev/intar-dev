@@ -97,7 +97,7 @@ jobs:
           digest-mismatch: error
           artifact-ids: ${{ needs.resolve.outputs.web_artifact }}
           run-id: ${{ needs.resolve.outputs.web_run }}
-          path: apps/web/dist
+          path: apps/web/.cloudflare/output
       - name: Set up the CI runtime
         uses: ./.github/actions/setup-runtime
       - name: Set up Bun cache

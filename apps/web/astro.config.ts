@@ -5,31 +5,19 @@ import react from "@astrojs/react";
 
 import tailwindcss from "@tailwindcss/vite";
 
-const isLocalDevelopment =
-  process.argv.includes("dev") || process.argv.includes("preview");
+import { cleanupWorker } from "./workers/image-registry-cleanup/worker.config";
+
+// `astro dev`, and `astro build --mode development` for a local preview.
+const isLocalDevelopment = process.argv.some((arg) => /^(dev|(--mode=)?development)$/.test(arg));
 
 // https://astro.build/config
 export default defineConfig({
   devToolbar: { enabled: false },
   adapter: cloudflare({
     imageService: "compile",
-    configPath: isLocalDevelopment
-      ? "./wrangler.local.jsonc"
-      : "./wrangler.jsonc",
-    auxiliaryWorkers: [
-      {
-        // The image registry cleanup worker builds and deploys with this site.
-        // It keeps its own bindings, its own cron, and its own type file.
-        configPath: isLocalDevelopment
-          ? "./workers/image-registry-cleanup/wrangler.local.jsonc"
-          : "./workers/image-registry-cleanup/wrangler.jsonc",
-      },
-    ],
-    persistState: isLocalDevelopment
-      ? process.env.PLAYWRIGHT_UI === "1"
-        ? false
-        : { path: ".wrangler/local-ui-state" }
-      : true,
+    prerenderEnvironment: "node",
+    auxiliaryWorkers: [{ config: cleanupWorker(isLocalDevelopment) }],
+    persistState: process.env.PLAYWRIGHT_UI !== "1",
     remoteBindings: false,
   }),
 
@@ -83,7 +71,6 @@ export default defineConfig({
         // on that request re-optimizes the bundle and reloads every open page,
         // which fails the first UI test of each worker.
         include: [
-          "picomatch",
           "@better-auth/core/context",
           "@better-auth/oauth-provider",
           "@better-auth/sso",

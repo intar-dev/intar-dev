@@ -21,6 +21,8 @@ const REQUEST_MS = 30_000;
  * {@link REQUEST_MS} when the bucket is slow. The CLI waits 300 s for the push.
  */
 const MANIFEST_PUSH_MS = 240_000;
+/** The admin usage read; see {@link heliopolisUsage}. */
+const USAGE_MS = 120_000;
 
 /**
  * Heliopolis could not answer: it failed, timed out, or refused the Worker's
@@ -124,7 +126,8 @@ export type HeliopolisUsage = { stored: number; images: Record<string, number> }
 
 /** {@link HeliopolisUsage} of `machines`, read whole; shared blobs count in every image. */
 export async function heliopolisUsage(env: HeliopolisEnv): Promise<HeliopolisUsage> {
-  const response = await request(env, "/v2/machines/usage", {});
+  // It lists the whole bucket and walks every root's manifests: more than REQUEST_MS on a cold cache.
+  const response = await request(env, "/v2/machines/usage", {}, USAGE_MS);
   if (!response.ok) {
     await response.body?.cancel();
     throw new HeliopolisUnavailable(`Heliopolis answered ${response.status} to usage`);

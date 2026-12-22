@@ -8,7 +8,7 @@ export function encodeBase64Url(value: Uint8Array): string {
 }
 
 /** Decodes canonical, unpadded base64url only; anything else throws. */
-export function decodeBase64Url(value: string): Uint8Array {
+export function decodeBase64Url(value: string): Uint8Array<ArrayBuffer> {
   if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("invalid base64url");
   const padded = value.replace(/-/g, "+").replace(/_/g, "/");
   const binary = atob(padded.padEnd(Math.ceil(padded.length / 4) * 4, "="));

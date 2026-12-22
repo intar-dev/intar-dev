@@ -525,6 +525,9 @@ describe("auth policy", () => {
         "/change-password",
         "/delete-user",
         "/unlink-account",
+        "/get-access-token",
+        "/refresh-token",
+        "/account-info",
         "/admin/create-user",
         "/admin/list-users",
         "/admin/ban-user",
@@ -580,7 +583,7 @@ describe("auth policy", () => {
 
   it("maps GitHub profiles and gates identities before mutation", async () => {
     const github = auth.options.socialProviders?.github;
-    const mappedUser = github?.mapProfileToUser?.({
+    const mappedUser = await github?.mapProfileToUser?.({
       login: "new-member",
     } as never);
     expect(mappedUser).toMatchObject({
@@ -699,6 +702,30 @@ describe("auth policy", () => {
       remaining: 0,
       open: false,
     });
+  });
+
+  it.each([
+    ["another account holds", "held-login"],
+    ["Intar can't store as a username", "short_code"],
+  ])("signs up a GitHub login %s without a username", async (_case, githubLogin) => {
+    await setTestSignupLimit(10);
+    await seedMember({ id: "held-login", githubAccountId: "4242111", now: Date.now() });
+
+    const callback = await completeGithubCallback({
+      ...(await beginGithubFlow()),
+      email: "later-holder@example.test",
+      githubAccountId: "4242112",
+      githubLogin,
+    });
+
+    expect(callback.headers.get("location")).toBe("http://localhost/courses");
+    await expect(
+      env.DB.prepare(
+        "SELECT username, display_username AS displayUsername FROM user WHERE email = ?",
+      )
+        .bind("later-holder@example.test")
+        .first(),
+    ).resolves.toEqual({ username: null, displayUsername: null });
   });
 
   it("refuses a GitHub sign-up at the limit without creating a user", async () => {

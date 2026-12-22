@@ -8,12 +8,9 @@ set -euo pipefail
 # The artifact's configuration is deployed as built: its
 # REGISTRY_CLEANUP_MODE, pinned by the production configuration step,
 # is the mode this release runs.
-cleanup_config="${GITHUB_WORKSPACE}/apps/web/dist/intar_dev_image_registry_cleanup/wrangler.json"
+cleanup_config="${GITHUB_WORKSPACE}/apps/web/.cloudflare/output/v1/workers/intar-dev-image-registry-cleanup/worker.config.json"
 test -f "${cleanup_config}"
-bucket_name="$(jq -er '
-  [.r2_buckets[] | select(.binding == "VM_IMAGE_REGISTRY_BUCKET")] |
-  select(length == 1) | .[0].bucket_name
-' "${DEPLOYMENT_CONFIG}")"
+bucket_name="$(jq -er '.env.VM_IMAGE_REGISTRY_BUCKET.name' "${DEPLOYMENT_CONFIG}")"
 tools/deploy/deploy-registry-cleanup.sh \
   "${cleanup_config}" \
   "${DATABASE_ID}" \

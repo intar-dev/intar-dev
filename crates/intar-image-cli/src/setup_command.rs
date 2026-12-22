@@ -27,6 +27,7 @@ pub(crate) const UMOCI_SHA256_ARM64: &str =
 /// The oldest QEMU whose `migrate` takes the channels a checkpoint is saved
 /// and restored through.
 const QEMU_FLOOR: (u32, u32) = (8, 2);
+const MIRROR: &str = "mirror.gcr.io";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const DOWNLOAD_TRIES: u32 = if cfg!(test) { 1 } else { 3 };
 
@@ -60,6 +61,7 @@ pub(crate) struct SetupCommand {
 pub(crate) struct Sources {
     /// `https://github.com`, or a test's server.
     pub(crate) github: String,
+    pub(crate) mirror: String,
     /// This computer's architecture: the tools are its own, and it builds
     /// its own images natively.
     pub(crate) host: BuildArch,
@@ -76,6 +78,7 @@ impl Sources {
         };
         Self {
             github: "https://github.com".to_owned(),
+            mirror: format!("https://{MIRROR}"),
             host,
             buildkit_sha256: buildkit.to_owned(),
             umoci_sha256: umoci.to_owned(),
@@ -248,7 +251,7 @@ pub(crate) fn install(args: &SetupCommand, sources: &Sources) -> Result<Installe
     std::fs::write(
         &daemon_config,
         format!(
-            "[worker.oci]\n  enabled = true\n  gc = true\n  max-parallelism = 2\n  maxUsedSpace = {BUILDKIT_MAX_USED_BYTES}\n\n[worker.containerd]\n  enabled = false\n"
+            "[worker.oci]\n  enabled = true\n  gc = true\n  max-parallelism = 2\n  maxUsedSpace = {BUILDKIT_MAX_USED_BYTES}\n\n[worker.containerd]\n  enabled = false\n\n[registry.\"docker.io\"]\n  mirrors = [\"{MIRROR}\"]\n"
         ),
     )
     .with_context(|| format!("failed to write {}", daemon_config.display()))?;
@@ -285,12 +288,30 @@ pub(crate) fn install(args: &SetupCommand, sources: &Sources) -> Result<Installe
     std::fs::write(&config, serde_json::to_vec_pretty(&document)?)
         .with_context(|| format!("failed to write {}", config.display()))?;
 
+    // Docker starts the daemon before BuildKit can use its own mirrors.
+    // Keep the original pinned image if Google has evicted this index.
+    let (_, digest) = BUILDKIT_IMAGE
+        .split_once('@')
+        .context("missing BuildKit digest")?;
+    let cached = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?
+        .head(format!("{}/v2/moby/buildkit/manifests/{digest}", sources.mirror))
+        .header(reqwest::header::ACCEPT, "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json")
+        .send()
+        .is_ok_and(|response| response.status().is_success());
+    let image = if cached {
+        format!("{MIRROR}/{BUILDKIT_IMAGE}")
+    } else {
+        BUILDKIT_IMAGE.to_owned()
+    };
+
     Ok(Installed {
         config,
         kino_amd64: kino_paths.remove(0),
         kino_arm64: kino_paths.remove(0),
         buildkit_run: format!(
-            "{BUILDKIT_IMAGE} --addr unix://{} --root {} --config {}",
+            "{image} --addr unix://{} --root {} --config {}",
             socket.display(),
             cache.join("buildkit").display(),
             daemon_config.display()
