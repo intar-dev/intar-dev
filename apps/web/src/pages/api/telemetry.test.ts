@@ -31,8 +31,35 @@ describe("telemetry relay", () => {
     expect(response.status).toBe(204);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(FARO_COLLECTOR_URL);
-    expect(init.headers).toEqual({ "content-type": "application/json", origin: "https://intar.dev" });
+    expect(init.headers).toEqual({
+      "content-type": "application/json",
+      origin: "https://intar.dev",
+      "x-faro-session-id": expect.any(String),
+    });
     expect(new TextDecoder().decode(init.body as ArrayBuffer)).toBe('{"meta":{}}');
+  });
+
+  it("gives every report its own session ID, so reports cannot be linked", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 202 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await post("https://intar.dev");
+    await post("https://intar.dev");
+
+    const ids = fetchMock.mock.calls.map(([, init]) => new Headers(init.headers).get("x-faro-session-id"));
+    expect(ids[0]).toBeTruthy();
+    expect(ids[1]).toBeTruthy();
+    expect(ids[0]).not.toBe(ids[1]);
+  });
+
+  it("logs a report the collector rejects", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("missing header", { status: 400 })));
+
+    const response = await post("https://intar.dev");
+
+    expect(response.status).toBe(400);
+    expect(log).toHaveBeenCalledWith(JSON.stringify({ message: "browser telemetry rejected", status: 400 }));
   });
 
   it("passes the collector's rate limit back to the browser", async () => {
