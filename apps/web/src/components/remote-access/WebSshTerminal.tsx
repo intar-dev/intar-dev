@@ -640,8 +640,10 @@ export function WebSshTerminal({
       fitGridRef.current?.();
       // Take focus only when nothing else holds it: a learner who moved to
       // the back link or the guidance while the VM booted keeps their place.
+      // An element around the terminal does not count: in-app navigation
+      // focuses the page's main region, so every started run arrives there.
       const active = document.activeElement;
-      if (!active || active === document.body) {
+      if (!active || active.contains(terminalContainerRef.current)) {
         terminalRef.current?.focus();
       }
       markTerminalStage("terminal-visible");

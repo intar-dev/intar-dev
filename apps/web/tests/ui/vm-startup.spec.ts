@@ -153,6 +153,25 @@ test("a lecture start click records terminal-start evidence", async ({ page, ui 
   expect(start.startRequests()).toBe(1);
 });
 
+test("typing reaches the shell right after a lecture start", async ({ page, ui }) => {
+  const typed: string[] = [];
+  await page.routeWebSocket("ws://terminal.example.test/terminal/**", (ws) => {
+    ws.onMessage((message) => {
+      if (typeof message !== "string") typed.push(message.toString());
+      else if ((JSON.parse(message) as TerminalControl).type === "open") {
+        ws.send(JSON.stringify({ type: "ready" }));
+      }
+    });
+  });
+  // The in-app navigation moves focus to the page's main region, which must
+  // not keep it from the terminal.
+  await startFromLecture(page, ui, { runState: "running" });
+  await expect(page.locator('[data-terminal-status="connected"]')).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Terminal input" })).toBeFocused();
+  await page.keyboard.type("ls");
+  await expect.poll(() => typed.join("")).toBe("ls");
+});
+
 test("startup notifications survive phase changes and stay open once the terminal is ready", async ({ page, ui }) => {
   const sockets: WebSocketRoute[] = [];
   let closed = 0;
