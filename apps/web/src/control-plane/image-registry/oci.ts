@@ -214,7 +214,8 @@ export function parseRange(header: string, size: number): { offset: number; leng
  *   host is assigned ({@link assignedImageSql}); a blob must also be indexed
  *   under `m`.
  * - `kino`: any current agent host, for Kino artifacts and their blobs only.
- * - `specs`: the spec of a VM this host is assigned.
+ * - `specs`: the spec of a VM this host is assigned and, on a platform host,
+ *   the specs of live revisions.
  */
 export async function readGrant(
   env: Cloudflare.Env,
@@ -368,6 +369,9 @@ const CURRENT_HOST_SQL = `host AS (
  *   allowed, and the run's content access.
  * - Images only: a platform host's `cached_images`, and the live or
  *   candidate revision of an enabled scenario.
+ * - Specs only: a platform host reads both specs of the live revision of an
+ *   enabled scenario. It renews snapshots from the spec of a shape's last
+ *   run, long after that run ended, and that run is often a verify run.
  * - Images only, personal and organization hosts: `cached_images` backed by
  *   an image preparation that names the digest and still passes its
  *   authority check.
@@ -376,7 +380,15 @@ function assignedImageSql(field: "image" | "spec"): string {
   const desiredVm = `SELECT 1 FROM host, desired, json_each(desired.doc_json, '$.vms') vm
     WHERE json_extract(vm.value, '$.${field}') = ?2 AND json_extract(vm.value, '$.desired_phase') = 'running'
       AND (host.scope = 'platform' OR EXISTS (${RUN_BACKS_VM_SQL}))`;
-  if (field === "spec") return desiredVm;
+  if (field === "spec") {
+    return `${desiredVm}
+    UNION ALL
+    SELECT 1 FROM host, scenarios scenario
+      JOIN scenario_revisions revision ON revision.scenario_id = scenario.id AND revision.rev = scenario.live_rev
+      JOIN json_each(revision.doc_json, '$.machines') machine
+     WHERE host.scope = 'platform' AND scenario.enabled = 1
+       AND ?2 IN (json_extract(machine.value, '$.spec'), json_extract(machine.value, '$.verify_spec'))`;
+  }
   return `${desiredVm}
     UNION ALL
     SELECT 1 FROM host, desired, json_each(desired.doc_json, '$.cached_images') cached

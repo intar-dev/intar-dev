@@ -12,6 +12,9 @@ export const FARO_COLLECTOR_URL =
  * Worker's request security has already checked the origin, the JSON content
  * type and the body size. Only the body is forwarded, never the visitor's
  * headers.
+ *
+ * The collector refuses a report without a session ID. Session tracking is
+ * off (see /privacy), so each report gets a random one that links it to nothing.
  */
 export const POST: APIRoute = async ({ request }) => {
   // Development and preview builds have nothing to report.
@@ -21,10 +24,17 @@ export const POST: APIRoute = async ({ request }) => {
   try {
     const upstream = await fetch(FARO_COLLECTOR_URL, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: "https://intar.dev" },
+      headers: {
+        "content-type": "application/json",
+        origin: "https://intar.dev",
+        "x-faro-session-id": crypto.randomUUID(),
+      },
       body: await request.arrayBuffer(),
       signal: AbortSignal.timeout(5_000),
     });
+    if (!upstream.ok && upstream.status !== 429) {
+      console.error(JSON.stringify({ message: "browser telemetry rejected", status: upstream.status }));
+    }
     const retryAfter = upstream.headers.get("retry-after");
     return new Response(null, {
       status: upstream.ok ? 204 : upstream.status,
